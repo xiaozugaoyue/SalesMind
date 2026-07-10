@@ -1,6 +1,6 @@
 {
   "name": "LoveSalesWork",
-  "version": "12.1.29",
+  "version": "12.1.31",
   "description": "Love SalesWork — AI 智能销售助手 CRM",
   "main": "./out/main/main.js",
   "license": "MIT",
