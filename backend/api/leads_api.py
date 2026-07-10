@@ -139,22 +139,71 @@ def convert_lead(request: Request, lead_id: int):
         conn.close()
         return {"code": 4004, "message": "Lead not found", "data": None}
     ld = _row(lead)
+    # Parse extra_data from lead for CRM fields
+    lead_extra = {}
+    try:
+        lead_extra = json.loads(ld.get("extra_data", "{}") or "{}")
+    except:
+        lead_extra = {}
+
     # Use first phone line as primary phone
     phones_text = ld.get("phones", "") or ""
-    primary_phone = phones_text.split("\n")[0].strip() if phones_text else ""
-    extra = json.dumps({
-        "douyin_id": ld.get("douyin_id", ""),
-        "source": ld.get("source", "企业查询"),
-        "biz_judgment": ld.get("biz_judgment", ""),
+    primary_phone = (phones_text.split("\n")[0] or "").strip() if phones_text else ""
+
+    # Map CRM fields from lead.extra_data → customer columns
+    customer_douyin_id = ld.get("douyin_id", "") or lead_extra.get("douyin_id", "")
+    customer_ip_location = lead_extra.get("ip_location", "")
+    customer_gender = lead_extra.get("gender", "")
+    customer_is_decision_maker = lead_extra.get("is_decision_maker", "")
+    customer_xiaohongshu_id = lead_extra.get("xiaohongshu_id", "")
+    customer_wechat_id = lead_extra.get("wechat_id", "")
+    customer_city = lead_extra.get("city", "")
+    customer_company_size = lead_extra.get("company_size", "")
+    customer_proficiency = lead_extra.get("proficiency", "")
+    customer_comm_style = lead_extra.get("communication_style", "")
+    customer_address = ld.get("address", "")
+
+    # Build tags: include biz_judgment and ip_location
+    tags_parts = ["企业查询"]
+    if ld.get("biz_judgment"):
+        tags_parts.append(ld["biz_judgment"])
+    if customer_ip_location:
+        tags_parts.append(customer_ip_location)
+
+    # Keep remaining CRM data in customer's extra_data
+    customer_extra = json.dumps({
         "legal_rep": ld.get("legal_rep", ""),
         "lead_phones": phones_text,
         "lead_id": lead_id,
+        "lead_source": ld.get("source", "风鸟查询"),
+        "proficiency": customer_proficiency,
+        "communication_style": customer_comm_style,
     }, ensure_ascii=False)
+
     c = conn.execute(
-        """INSERT INTO customers (name, phone, company, tags, pool, owner_id, extra_data)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        [ld["company"], primary_phone, ld["company"],
-         "企业查询", "private", uid, extra],
+        """INSERT INTO customers
+           (name, phone, company, position, gender, is_decision_maker,
+            source, douyin_id, xiaohongshu_id, wechat_id,
+            city, company_size, tags, pool, owner_id, extra_data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            ld["company"],        # name
+            primary_phone,        # phone
+            ld["company"],        # company
+            "",                   # position (keep empty for now)
+            customer_gender,
+            customer_is_decision_maker,
+            "企业查询",           # source
+            customer_douyin_id,
+            customer_xiaohongshu_id,
+            customer_wechat_id,
+            customer_city,
+            customer_company_size,
+            " ".join(tags_parts), # tags
+            "private",            # pool
+            uid,
+            customer_extra,
+        ],
     )
     conn.execute("UPDATE leads SET status='converted', updated_at=CURRENT_TIMESTAMP WHERE id=?", [lead_id])
     conn.commit()

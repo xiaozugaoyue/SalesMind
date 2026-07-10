@@ -3,10 +3,19 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Search, Building2, Phone, MapPin, User, Trash2, Edit3, X, Camera, Loader2,
   ScanLine, AlertTriangle, Clipboard, ChevronDown, ChevronRight, Save, UserPlus, Check,
+  Globe, Users, Target, MessageCircle, Hash, Briefcase, Gauge, Tags,
 } from 'lucide-react'
 import { enterpriseApi, leadsApi } from '@/app/lib/api'
 import { cn } from '@/lib/utils'
 import { toast } from '@/app/stores/toast-store'
+
+// ── CRM field options ──
+const GENDER_OPTIONS = ['', '男', '女', '未知']
+const DECISION_MAKER_OPTIONS = ['', '是', '否', '待确认']
+const COMPANY_SIZE_OPTIONS = ['', '1-10人', '11-50人', '51-200人', '201-500人', '500人以上']
+const PROFICIENCY_OPTIONS = ['', '高', '中', '低', '未评估']
+const COMM_STYLE_OPTIONS = ['', '直接型', '分析型', '关系型', '表达型', '未评估']
+const BIZ_OPTIONS = ['', '直播客户', '短视频客户', '潜在客户', '无效线索']
 
 export default function EnterprisePage() {
   const qc = useQueryClient()
@@ -19,8 +28,10 @@ export default function EnterprisePage() {
   const [companyName, setCompanyName] = useState('')
   const [ocrImage, setOcrImage] = useState<string | null>(null)
   const [ocrStatus, setOcrStatus] = useState<'idle' | 'running' | 'done' | 'error'>('idle')
+  const [ocrProgress, setOcrProgress] = useState('') // progress phase text
   const [ocrTexts, setOcrTexts] = useState<string[]>([])
   const [queryStatus, setQueryStatus] = useState<'idle' | 'searching' | 'done' | 'error'>('idle')
+  const [queryError, setQueryError] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
 
   // ── Right: search result (from enterprise API) ──
@@ -29,6 +40,18 @@ export default function EnterprisePage() {
   const [editDouyin, setEditDouyin] = useState('')
   const [editLegal, setEditLegal] = useState('')
   const [editBiz, setEditBiz] = useState('')
+  const [editIpLocation, setEditIpLocation] = useState('')        // ★ IP属地
+  const [editAddress, setEditAddress] = useState('')              // ★ 地址
+  // ★ CRM扩展字段
+  const [editGender, setEditGender] = useState('')
+  const [editIsDecisionMaker, setEditIsDecisionMaker] = useState('')
+  const [editXiaohongshu, setEditXiaohongshu] = useState('')
+  const [editWechat, setEditWechat] = useState('')
+  const [editCity, setEditCity] = useState('')
+  const [editCompanySize, setEditCompanySize] = useState('')
+  const [editProficiency, setEditProficiency] = useState('')
+  const [editCommStyle, setEditCommStyle] = useState('')
+  const [showExtra, setShowExtra] = useState(false)               // 折叠"更多信息"
   const [showRelated, setShowRelated] = useState(false)
   const [importing, setImporting] = useState(false)
 
@@ -40,10 +63,12 @@ export default function EnterprisePage() {
   })
   const leads = (leadsData?.data?.items || []) as Array<Record<string, unknown>>
 
-  // ── OCR: paste handler (local first, cloud fallback) ──
+  // ── OCR: paste handler with progress ──
   const runOcr = useCallback(async (blob: Blob) => {
     setOcrStatus('running')
+    setOcrProgress('正在上传图片...')
     setOcrTexts([])
+
     const tryOcr = async (url: string, needAuth: boolean) => {
       const formData = new FormData()
       formData.append('image', blob, 'screenshot.png')
@@ -55,21 +80,39 @@ export default function EnterprisePage() {
       const resp = await fetch(url, { method: 'POST', body: formData, headers })
       return resp.json()
     }
+
     try {
-      // Try local first (fast), fall back to cloud
-      let j: any
-      try { j = await tryOcr('http://127.0.0.1:5199/ocr', false) } catch { j = null }
-      if (!j || j.code !== 0) j = await tryOcr('/api/enterprise-phone/ocr', true)
+      // Try local first, then cloud
+      let j: any = null
+      try {
+        setOcrProgress('本地OCR识别中...')
+        j = await tryOcr('http://127.0.0.1:5199/ocr', false)
+      } catch {
+        j = null
+      }
+
+      if (!j || j.code !== 0) {
+        setOcrProgress('云端OCR识别中...')
+        j = await tryOcr('/api/enterprise-phone/ocr', true)
+      }
+
       if (j?.code === 0 && j.data) {
         const d = j.data
+        setOcrProgress('解析完成')
         if (d.company_name) { setCompanyName(d.company_name) }
         if (d.douyin_id) setEditDouyin(d.douyin_id)
+        if (d.ip_location) setEditIpLocation(d.ip_location)     // ★ 填入IP属地
+        if (d.address) setEditAddress(d.address)                 // ★ 填入地址
         setOcrTexts(d.all_texts || [])
         setOcrStatus('done')
       } else {
         setOcrStatus('error')
+        toast.error(j?.message || 'OCR 识别失败')
       }
-    } catch { setOcrStatus('error') }
+    } catch {
+      setOcrStatus('error')
+      toast.error('OCR 服务不可用')
+    }
   }, [])
 
   const handlePaste = useCallback(async (e: React.ClipboardEvent) => {
@@ -95,24 +138,60 @@ export default function EnterprisePage() {
     runOcr(file)
   }, [runOcr])
 
-  // ── Search (cloud API) ──
+  // ── Search with timeout ──
   const handleSearch = async () => {
     const name = companyName.trim(); if (!name) return
-    setQueryStatus('searching'); setSearchResult(null)
+    setQueryStatus('searching')
+    setQueryError('')
+    setSearchResult(null)
     try {
-      const res = await enterpriseApi.search(name)
+      // 30s timeout to avoid hanging
+      const res = await Promise.race([
+        enterpriseApi.search(name),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 30000))
+      ])
       const d = (res as any)?.data as Record<string, unknown> | undefined
       if (d) {
         setSearchResult(d)
         setEditPhones((d.phone as string) || '')
         setEditLegal((d.legal_name as string) || '')
-        setQueryStatus('done')
-      } else { setQueryStatus('error') }
-      setEditDouyin(''); setEditBiz(''); setShowRelated(false); setSelectedLead(null)
-    } catch { setQueryStatus('error') }
+        if (d.status === 'blocked') {
+          setQueryError((d as any)?.dedup?.reason || '该企业已被保护')
+          setQueryStatus('error')
+        } else {
+          setQueryStatus('done')
+        }
+      } else {
+        setQueryError('未查询到结果')
+        setQueryStatus('error')
+      }
+      // Reset CRM fields
+      setEditDouyin('')
+      setEditIpLocation('')
+      setEditAddress('')
+      setEditBiz('')
+      setEditGender('')
+      setEditIsDecisionMaker('')
+      setEditXiaohongshu('')
+      setEditWechat('')
+      setEditCity('')
+      setEditCompanySize('')
+      setEditProficiency('')
+      setEditCommStyle('')
+      setShowRelated(false)
+      setShowExtra(false)
+      setSelectedLead(null)
+    } catch (err: any) {
+      if (err?.message === 'timeout') {
+        setQueryError('查询超时（30秒），风鸟可能响应较慢，请重试')
+      } else {
+        setQueryError('查询失败：' + (err?.message || '网络异常'))
+      }
+      setQueryStatus('error')
+    }
   }
 
-  // ── Save to leads ──
+  // ── Save to leads (extended CRM fields in extra_data) ──
   const handleSaveToLeads = async () => {
     if (!searchResult) return
     setImporting(true)
@@ -122,18 +201,50 @@ export default function EnterprisePage() {
         phones: editPhones,
         douyin_id: editDouyin,
         legal_rep: editLegal,
+        address: editAddress || (searchResult.address as string) || '',
         biz_judgment: editBiz,
         source: '风鸟查询',
-        extra_data: { related: searchResult.related || [] },
+        extra_data: {
+          related: searchResult.related || [],
+          ip_location: editIpLocation,
+          gender: editGender,
+          is_decision_maker: editIsDecisionMaker,
+          xiaohongshu_id: editXiaohongshu,
+          wechat_id: editWechat,
+          city: editCity,
+          company_size: editCompanySize,
+          proficiency: editProficiency,
+          communication_style: editCommStyle,
+          search_result: {
+            phone: searchResult.phone,
+            legal_name: searchResult.legal_name,
+            status: searchResult.status,
+          },
+        },
       })
       toast.success('已保存到待清洗列表')
+      // Reset all
       setSearchResult(null)
       setCompanyName('')
       setOcrImage(null)
       setOcrTexts([])
       setQueryStatus('idle')
+      setEditDouyin('')
+      setEditIpLocation('')
+      setEditAddress('')
+      setEditBiz('')
+      setEditGender('')
+      setEditIsDecisionMaker('')
+      setEditXiaohongshu('')
+      setEditWechat('')
+      setEditCity('')
+      setEditCompanySize('')
+      setEditProficiency('')
+      setEditCommStyle('')
       qc.invalidateQueries({ queryKey: ['leads'] })
-    } catch { toast.error('保存失败') }
+    } catch {
+      toast.error('保存失败')
+    }
     setImporting(false)
   }
 
@@ -156,7 +267,6 @@ export default function EnterprisePage() {
     } catch { toast.error('录入失败') }
   }
 
-  // ── Delete lead ──
   const handleDeleteLead = async (id: number) => {
     if (!confirm('确定删除？')) return
     try {
@@ -166,7 +276,6 @@ export default function EnterprisePage() {
     } catch { toast.error('删除失败') }
   }
 
-  // ── Save lead edits ──
   const handleSaveLeadEdit = async () => {
     if (!selectedLead || !editingLead) return
     try {
@@ -182,6 +291,11 @@ export default function EnterprisePage() {
     } catch { toast.error('更新失败') }
   }
 
+  // ── Get extra_data safely ──
+  const getExtra = (lead: Record<string, unknown>) => {
+    try { return (lead.extra_data as Record<string, unknown>) || {} } catch { return {} }
+  }
+
   // ── Render ──
   return (
     <div className="flex h-full overflow-hidden" onPaste={handlePaste}>
@@ -191,15 +305,22 @@ export default function EnterprisePage() {
         <div className="p-3 border-b border-[var(--border)] shrink-0 space-y-2">
           <div
             className={cn('rounded-xl border-2 border-dashed transition-all cursor-pointer min-h-[120px] flex flex-col items-center justify-center p-3',
-              'border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)]/50')}
+              'border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)]/50',
+              ocrStatus === 'running' && 'border-[var(--primary)]/60 bg-[var(--primary)]/5')}
             onDragOver={(e) => { e.preventDefault() }}
             onDrop={handleDrop}
             onClick={() => inputRef.current?.focus()}
           >
-            {ocrImage ? (
+            {ocrImage && ocrStatus !== 'running' ? (
               <img src={ocrImage} alt="" className="max-h-[140px] rounded-lg object-contain" />
             ) : ocrStatus === 'running' ? (
-              <div className="text-center"><Loader2 size={24} className="animate-spin mx-auto text-[var(--primary)]" /><p className="text-xs text-[var(--muted-foreground)] mt-1">OCR 识别中...</p></div>
+              <div className="text-center space-y-1.5">
+                <Loader2 size={24} className="animate-spin mx-auto text-[var(--primary)]" />
+                <p className="text-xs text-[var(--primary)] font-medium">OCR {ocrProgress}</p>
+                <div className="w-32 h-1 bg-[var(--muted)] rounded-full overflow-hidden mx-auto">
+                  <div className="h-full bg-[var(--primary)] rounded-full animate-pulse w-[60%]" />
+                </div>
+              </div>
             ) : (
               <div className="text-center space-y-1">
                 <Camera size={22} className="mx-auto text-[var(--muted-foreground)]" />
@@ -218,11 +339,16 @@ export default function EnterprisePage() {
               onKeyDown={e => e.key === 'Enter' && handleSearch()}
               placeholder="输入企业名称..." className="flex-1 px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs outline-none focus:ring-1 focus:ring-[var(--ring)]" />
             <button onClick={handleSearch} disabled={!companyName.trim() || queryStatus === 'searching'}
-              className="px-4 py-2 rounded-lg bg-[var(--primary)] text-white text-xs font-medium hover:opacity-90 disabled:opacity-50">
+              className="px-4 py-2 rounded-lg bg-[var(--primary)] text-white text-xs font-medium hover:opacity-90 disabled:opacity-50 flex items-center gap-1 min-w-[40px] justify-center">
               {queryStatus === 'searching' ? <Loader2 size={14} className="animate-spin" /> : <Search size={14} />}
+              <span className="hidden sm:inline">{queryStatus === 'searching' ? '查询中' : '搜索'}</span>
             </button>
           </div>
-          {queryStatus === 'error' && <p className="text-[10px] text-red-500">查询失败，请重试</p>}
+          {queryStatus === 'error' && queryError && (
+            <div className="flex items-center gap-1 text-[10px] text-red-500 bg-red-50 rounded px-2 py-1">
+              <AlertTriangle size={12} />{queryError}
+            </div>
+          )}
         </div>
 
         {/* Tab bar */}
@@ -281,42 +407,125 @@ export default function EnterprisePage() {
                   {selectedLead ? (selectedLead.company as string) : (searchResult?.name as string)}
                 </h2>
                 <p className="text-[10px] text-[var(--muted-foreground)]">
-                  {selectedLead ? `来源: ${selectedLead.source || '风鸟查询'}` : '风鸟查询结果'}
+                  {selectedLead ? `来源: ${selectedLead.source || '风鸟查询'}` : `风鸟查询结果 · ${(searchResult?.status === 'success' ? '成功' : searchResult?.status === 'partial' ? '部分信息' : searchResult?.status === 'blocked' ? '已保护' : '待确认')}`}
                 </p>
               </div>
               <button onClick={() => { setSelectedLead(null); setSearchResult(null); setEditingLead(false) }}
                 className="p-1.5 rounded-lg hover:bg-[var(--muted)]"><X size={14} /></button>
             </div>
 
-            {/* Fields */}
+            {/* Search result fields */}
             {searchResult && !selectedLead && (
               <>
                 <Field label="公司名称" icon={<Building2 size={12} />}>
                   <input value={searchResult.name as string || ''} readOnly
                     className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--muted)] text-xs outline-none" />
                 </Field>
-                <Field label="电话" icon={<Phone size={12} />}>
+                <Field label="电话（多行, 换行分隔）" icon={<Phone size={12} />}>
                   <textarea value={editPhones} onChange={e => setEditPhones(e.target.value)}
                     rows={4} placeholder="多行, 换行分隔"
                     className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none focus:ring-1 focus:ring-[var(--ring)] resize-none font-mono" />
                 </Field>
+
+                {/* ★ Row 1: Douyin + IP Location */}
                 <div className="grid grid-cols-2 gap-3">
-                  <Field label="抖音号" icon={<Clipboard size={12} />}>
+                  <Field label="抖音号" icon={<Hash size={12} />}>
                     <input value={editDouyin} onChange={e => setEditDouyin(e.target.value)} placeholder="OCR自动提取"
                       className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none focus:ring-1 focus:ring-[var(--ring)]" />
                   </Field>
+                  <Field label="IP属地" icon={<Globe size={12} />}>
+                    <input value={editIpLocation} onChange={e => setEditIpLocation(e.target.value)} placeholder="OCR自动提取"
+                      className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none focus:ring-1 focus:ring-[var(--ring)]" />
+                  </Field>
+                </div>
+
+                {/* Row 2: Legal + Address */}
+                <div className="grid grid-cols-2 gap-3">
                   <Field label="法人" icon={<User size={12} />}>
                     <input value={editLegal} onChange={e => setEditLegal(e.target.value)} placeholder="风鸟查询"
                       className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none focus:ring-1 focus:ring-[var(--ring)]" />
                   </Field>
+                  <Field label="地址" icon={<MapPin size={12} />}>
+                    <input value={editAddress} onChange={e => setEditAddress(e.target.value)} placeholder="OCR自动提取"
+                      className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none focus:ring-1 focus:ring-[var(--ring)]" />
+                  </Field>
                 </div>
-                <Field label="业务判断" icon={<Clipboard size={12} />}>
+
+                {/* ★ CRM extended fields: 业务判断 always visible */}
+                <Field label="业务判断" icon={<Target size={12} />}>
                   <select value={editBiz} onChange={e => setEditBiz(e.target.value)}
                     className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none">
-                    <option value="">-- 选择 --</option>
-                    {['直播客户', '短视频客户', '潜在客户', '无效线索'].map(o => <option key={o} value={o}>{o}</option>)}
+                    {BIZ_OPTIONS.map(o => <option key={o} value={o}>{o || '-- 选择 --'}</option>)}
                   </select>
                 </Field>
+
+                {/* ★ Collapsible: More CRM fields */}
+                <div>
+                  <button onClick={() => setShowExtra(!showExtra)}
+                    className="flex items-center gap-1 text-xs font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+                    {showExtra ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    更多客户信息（客户管理字段）
+                  </button>
+                  {showExtra && (
+                    <div className="mt-2 space-y-2 p-3 rounded-lg bg-[var(--muted)]/50 border border-[var(--border)]">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-0.5">
+                          <span className="text-[10px] text-[var(--muted-foreground)]">性别</span>
+                          <select value={editGender} onChange={e => setEditGender(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none">
+                            {GENDER_OPTIONS.map(o => <option key={o} value={o}>{o || '-- 选择 --'}</option>)}
+                          </select>
+                        </div>
+                        <div className="space-y-0.5">
+                          <span className="text-[10px] text-[var(--muted-foreground)]">决策人</span>
+                          <select value={editIsDecisionMaker} onChange={e => setEditIsDecisionMaker(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none">
+                            {DECISION_MAKER_OPTIONS.map(o => <option key={o} value={o}>{o || '-- 选择 --'}</option>)}
+                          </select>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <Field label="微信号" icon={<MessageCircle size={12} />}>
+                          <input value={editWechat} onChange={e => setEditWechat(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none" />
+                        </Field>
+                        <Field label="小红书号" icon={<Hash size={12} />}>
+                          <input value={editXiaohongshu} onChange={e => setEditXiaohongshu(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none" />
+                        </Field>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <Field label="城市" icon={<MapPin size={12} />}>
+                          <input value={editCity} onChange={e => setEditCity(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none" />
+                        </Field>
+                        <div className="space-y-0.5">
+                          <span className="text-[10px] text-[var(--muted-foreground)]">公司规模</span>
+                          <select value={editCompanySize} onChange={e => setEditCompanySize(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none">
+                            {COMPANY_SIZE_OPTIONS.map(o => <option key={o} value={o}>{o || '-- 选择 --'}</option>)}
+                          </select>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-0.5">
+                          <span className="text-[10px] text-[var(--muted-foreground)]">意向度</span>
+                          <select value={editProficiency} onChange={e => setEditProficiency(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none">
+                            {PROFICIENCY_OPTIONS.map(o => <option key={o} value={o}>{o || '-- 选择 --'}</option>)}
+                          </select>
+                        </div>
+                        <div className="space-y-0.5">
+                          <span className="text-[10px] text-[var(--muted-foreground)]">沟通风格</span>
+                          <select value={editCommStyle} onChange={e => setEditCommStyle(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none">
+                            {COMM_STYLE_OPTIONS.map(o => <option key={o} value={o}>{o || '-- 选择 --'}</option>)}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {/* Related companies */}
                 {searchResult?.related && (searchResult.related as any[])?.length > 0 && (
@@ -367,8 +576,7 @@ export default function EnterprisePage() {
                       <Field label="业务判断" icon={<Clipboard size={12} />}>
                         <select id="lead-edit-biz" defaultValue={selectedLead.biz_judgment as string || ''}
                           className="w-full px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--background)] text-xs outline-none">
-                          <option value="">-- 选择 --</option>
-                          {['直播客户', '短视频客户', '潜在客户', '无效线索'].map(o => <option key={o} value={o}>{o}</option>)}
+                          {BIZ_OPTIONS.map(o => <option key={o} value={o}>{o || '-- 选择 --'}</option>)}
                         </select>
                       </Field>
                     </div>
@@ -389,7 +597,13 @@ export default function EnterprisePage() {
                     </InfoRow>
                     <InfoRow label="抖音号" value={selectedLead.douyin_id as string || '-'} />
                     <InfoRow label="法人" value={selectedLead.legal_rep as string || '-'} />
+                    <InfoRow label="IP属地" value={(getExtra(selectedLead).ip_location as string) || '-'} />
+                    <InfoRow label="地址" value={selectedLead.address as string || '-'} />
                     <InfoRow label="业务判断" value={selectedLead.biz_judgment as string || '-'} />
+                    <InfoRow label="性别 / 决策人" value={`${(getExtra(selectedLead).gender as string) || '-'} / ${(getExtra(selectedLead).is_decision_maker as string) || '-'}`} />
+                    <InfoRow label="微信 / 小红书" value={`${(getExtra(selectedLead).wechat_id as string) || '-'} / ${(getExtra(selectedLead).xiaohongshu_id as string) || '-'}`} />
+                    <InfoRow label="城市 / 规模" value={`${(getExtra(selectedLead).city as string) || '-'} / ${(getExtra(selectedLead).company_size as string) || '-'}`} />
+                    <InfoRow label="意向度 / 沟通风格" value={`${(getExtra(selectedLead).proficiency as string) || '-'} / ${(getExtra(selectedLead).communication_style as string) || '-'}`} />
                     <InfoRow label="创建时间" value={(selectedLead.created_at as string || '').slice(0, 16)} />
                     <div className="flex gap-2 pt-2">
                       <button onClick={() => setEditingLead(true)}
