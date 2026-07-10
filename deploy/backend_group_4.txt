@@ -1,0 +1,559 @@
+# Group 4/10 - 4 files, ~20624 bytes
+# Files: api/auth_middleware.py, api/cards_api.py, api/chat.py, api/commission.py
+cd /opt/salesmind
+mkdir -p backend/api
+cat > backend/api/auth_middleware.py << 'EOF'
+"""简易权限中间件 — 检查用户角色"""
+
+from fastapi import Request, HTTPException
+from backend.database import get_db
+
+def require_role(role: str):
+    """检查当前用户是否具备指定角色权限"""
+    async def checker(request: Request):
+        user_id = int(request.query_params.get("user_id", 1))
+        conn = get_db()
+        user = conn.execute("SELECT role FROM users WHERE id=?", [user_id]).fetchone()
+        conn.close()
+        if not user: raise HTTPException(403, "User not found")
+        roles = {"admin": 3, "manager": 2, "sales": 1}
+        if roles.get(user["role"], 0) < roles.get(role, 0):
+            raise HTTPException(403, f"需要{role}权限，当前角色: {user['role']}")
+        return True
+    return checker
+
+def is_admin(user_id: int = 1) -> bool:
+    conn = get_db()
+    user = conn.execute("SELECT role FROM users WHERE id=?", [user_id]).fetchone()
+    conn.close()
+    return user and user["role"] == "admin"
+EOF
+mkdir -p backend/api
+cat > backend/api/cards_api.py << 'EOF'
+"""名片共享 API"""
+
+import json
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData
+
+router = APIRouter()
+
+@router.get("/")
+def list_cards(search: str = Query(""), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
+    conn = get_db()
+    where = "1=1"; params = []
+    if search:
+        where += " AND (name LIKE ? OR company LIKE ? OR position LIKE ? OR tags LIKE ? OR phone LIKE ?)"
+        params = [f"%{search}%"] * 5
+    total = conn.execute(f"SELECT COUNT(*) FROM shared_cards WHERE {where}", params).fetchone()[0]
+    items = conn.execute(f"SELECT sc.*, u.name as author_name FROM shared_cards sc LEFT JOIN users u ON sc.user_id=u.id WHERE {where} ORDER BY sc.created_at DESC LIMIT ? OFFSET ?", params + [page_size, (page-1)*page_size]).fetchall()
+    conn.close()
+    return ApiResponse(data=PaginatedData(items=[dict(r) for r in items], total=total, page=page, page_size=page_size).model_dump()).model_dump()
+
+@router.post("/")
+def add_card(user_id: int = 1, name: str = "", company: str = "", position: str = "", phone: str = "", tags: str = "[]", industry: str = "", card_type: str = "", intro: str = "", wechat: str = ""):
+    if not name.strip(): return ApiResponse(code=4000, message="姓名不能为空").model_dump()
+    conn = get_db()
+    c = conn.execute("INSERT INTO shared_cards (user_id,name,company,position,phone,tags,industry,card_type,intro,wechat) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     [user_id, name, company, position, phone, tags, industry, card_type, intro, wechat])
+    conn.commit(); conn.close()
+    return ApiResponse(data={"id": c.lastrowid}, message="名片已添加").model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/chat.py << 'EOF'
+"""AI 对话 API — 创建对话 / 发送消息 / AI 智能回复 / 编辑消息 / 重新生成"""
+
+import json
+import asyncio
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import (
+    ApiResponse, PaginatedData,
+    ConversationCreate, MessageCreate, MessageEdit,
+    RegenerateRequest, StatusUpdate,
+)
+from backend.ai_provider import ai_provider
+
+router = APIRouter()
+
+
+def row_to_dict(row) -> dict:
+    if row is None:
+        return {}
+    return dict(row)
+
+
+@router.get("/by-customer/{customer_id}")
+def get_conversation_by_customer(customer_id: int):
+    """Get existing active conversation for a customer, or return null."""
+    conn = get_db()
+    conv = conn.execute(
+        "SELECT * FROM conversations WHERE customer_id=? AND status='active' ORDER BY updated_at DESC LIMIT 1",
+        [customer_id],
+    ).fetchone()
+    conn.close()
+    if conv:
+        return ApiResponse(data=row_to_dict(conv)).model_dump()
+    return ApiResponse(data=None, message="No active conversation").model_dump()
+
+
+@router.post("/")
+def create_conversation(body: ConversationCreate):
+    """Create a new conversation (fast, no AI blocking)."""
+    conn = get_db()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [body.customer_id]).fetchone()
+    if not customer:
+        conn.close()
+        return {"code": 4004, "message": "Customer not found", "data": None}
+
+    name = customer["name"] or "客户"
+    title = body.title or f"与 {name} 的对话"
+
+    cursor = conn.execute(
+        "INSERT INTO conversations (customer_id, title, status, context) VALUES (?, ?, 'active', ?)",
+        [body.customer_id, title, body.context or "{}"],
+    )
+    conv_id = cursor.lastrowid
+
+    # Add a placeholder message while AI generates
+    # Default placeholder message
+    placeholder = f"你好{name}，我是你的专属销售顾问，很高兴为你服务！请问有什么可以帮助你的？"
+    conn.execute("INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)", [conv_id, placeholder])
+    conn.commit()
+
+    # Try async AI generation in background
+    try:
+        import threading
+        def gen_opening():
+            try:
+                client_info = {"name": customer["name"] or "客户", "company": customer["company"] or "", "position": customer["position"] or ""}
+                loop = asyncio.new_event_loop()
+                opening = loop.run_until_complete(ai_provider.generate_opening(client_info))
+                loop.close()
+                if opening and not opening.startswith('[AI Error'):
+                    db2 = get_db()
+                    db2.execute("UPDATE messages SET content=? WHERE id=(SELECT MAX(id) FROM messages WHERE conversation_id=?)", [opening, conv_id])
+                    db2.commit(); db2.close()
+            except: pass
+        threading.Thread(target=gen_opening, daemon=True).start()
+    except: pass
+
+    conversation = conn.execute("SELECT * FROM conversations WHERE id = ?", [conv_id]).fetchone()
+    messages = conn.execute("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at", [conv_id]).fetchall()
+    conn.close()
+    return ApiResponse(data={"conversation": row_to_dict(conversation), "messages": [row_to_dict(m) for m in messages]}).model_dump()
+
+
+@router.get("/")
+def list_conversations(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    search: str = Query(""),
+    status: str = Query(""),
+    sort: str = Query("updated_at"),
+):
+    """List conversations with filters."""
+    conn = get_db()
+    where = ["1=1"]
+    params = []
+
+    if search:
+        where.append("(c.title LIKE ? OR cust.name LIKE ?)")
+        params.extend([f"%{search}%", f"%{search}%"])
+    if status:
+        where.append("c.status = ?")
+        params.append(status)
+
+    where_sql = " AND ".join(where)
+    sort_col = "c.updated_at" if sort == "updated_at" else "c.created_at"
+
+    count = conn.execute(
+        f"SELECT COUNT(*) as total FROM conversations c LEFT JOIN customers cust ON c.customer_id = cust.id WHERE {where_sql}",
+        params,
+    ).fetchone()["total"]
+
+    items = conn.execute(
+        f"""SELECT c.*, cust.name as customer_name, cust.grade as customer_grade, cust.extra_data as customer_extra, cust.phone as customer_phone
+            FROM conversations c
+            LEFT JOIN customers cust ON c.customer_id = cust.id
+            WHERE {where_sql} ORDER BY {sort_col} DESC LIMIT ? OFFSET ?""",
+        params + [page_size, (page - 1) * page_size],
+    ).fetchall()
+
+    conn.close()
+    return ApiResponse(
+        data=PaginatedData(
+            items=[row_to_dict(r) for r in items],
+            total=count,
+            page=page,
+            page_size=page_size,
+        ).model_dump()
+    ).model_dump()
+
+
+@router.get("/{conversation_id}")
+def get_conversation(conversation_id: int):
+    """Get conversation details."""
+    conn = get_db()
+    conv = conn.execute(
+        """SELECT c.*, cust.name as customer_name, cust.company as customer_company, cust.grade as customer_grade, cust.extra_data as customer_extra
+           FROM conversations c LEFT JOIN customers cust ON c.customer_id = cust.id
+           WHERE c.id = ?""",
+        [conversation_id],
+    ).fetchone()
+    if not conv:
+        conn.close()
+        return {"code": 4004, "message": "Conversation not found", "data": None}
+    conn.close()
+    return ApiResponse(data=row_to_dict(conv)).model_dump()
+
+
+@router.get("/{conversation_id}/messages")
+def get_messages(conversation_id: int):
+    """Get all messages for a conversation."""
+    conn = get_db()
+    messages = conn.execute(
+        "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at",
+        [conversation_id],
+    ).fetchall()
+    conn.close()
+    return ApiResponse(data=[row_to_dict(m) for m in messages]).model_dump()
+
+
+@router.post("/{conversation_id}/messages")
+def send_message(conversation_id: int, body: MessageCreate):
+    """Send a user message and get AI reply with RAG context."""
+    conn = get_db()
+
+    # Save user message
+    conn.execute(
+        "INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
+        [conversation_id, body.role, body.content],
+    )
+
+    # Get conversation context
+    conv = conn.execute("SELECT * FROM conversations WHERE id = ?", [conversation_id]).fetchone()
+    if not conv:
+        conn.close()
+        return {"code": 4004, "message": "Conversation not found", "data": None}
+
+    # Get customer profile
+    customer = conn.execute(
+        "SELECT * FROM customers WHERE id = ?", [conv["customer_id"]]
+    ).fetchone()
+    customer_profile = customer["profile"] if customer and customer["profile"] else ""
+
+    # Get recent messages
+    messages = conn.execute(
+        "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at",
+        [conversation_id],
+    ).fetchall()
+    history = [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    # RAG: search knowledge base
+    knowledge_items = conn.execute(
+        """SELECT title, content FROM knowledge
+           WHERE id IN (SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ?)
+           LIMIT 5""",
+        [body.content],
+    ).fetchall()
+    kn_context = "\n".join(f"# {k['title']}\n{k['content'][:300]}" for k in knowledge_items) if knowledge_items else ""
+
+    # Check for product mentions
+    product_context = ""
+    if any(kw in body.content for kw in ["价格", "配置", "型号", "多少钱", "产品", "电脑", "设备"]):
+        products = conn.execute("SELECT name, specs, price, description FROM products LIMIT 5").fetchall()
+        if products:
+            product_context = "\n".join(
+                f"# {p['name']} | 价格：{p['price']}元\n配置：{p['specs']}\n{p['description'][:200]}"
+                for p in products
+            )
+
+    # Generate AI reply
+    ai_reply = asyncio.new_event_loop().run_until_complete(
+        ai_provider.generate_reply(
+            user_message=body.content,
+            conversation_history=history,
+            knowledge_context=kn_context,
+            customer_profile=customer_profile,
+            product_context=product_context,
+        )
+    )
+
+    # Save AI reply
+    conn.execute(
+        "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)",
+        [conversation_id, ai_reply],
+    )
+
+    # Update conversation timestamp
+    conn.execute("UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [conversation_id])
+    conn.commit()
+
+    new_messages = conn.execute(
+        "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 2",
+        [conversation_id],
+    ).fetchall()
+    conn.close()
+
+    return ApiResponse(data={
+        "user_message": row_to_dict(new_messages[1]) if len(new_messages) > 1 else None,
+        "ai_reply": row_to_dict(new_messages[0]),
+        "knowledge_used": [row_to_dict(k) for k in knowledge_items] if knowledge_items else [],
+    }).model_dump()
+
+
+@router.put("/messages/{message_id}")
+def edit_message(message_id: int, body: MessageEdit):
+    """Edit an AI message."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE messages SET content = ?, edited = 1 WHERE id = ?",
+        [body.content, message_id],
+    )
+    conn.commit()
+    msg = conn.execute("SELECT * FROM messages WHERE id = ?", [message_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(msg)).model_dump()
+
+
+@router.patch("/{conversation_id}")
+def update_status(conversation_id: int, body: StatusUpdate):
+    """Update conversation status."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE conversations SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [body.status, conversation_id],
+    )
+    # If won, record in customer extra_data
+    if body.status == "won":
+        conn.execute(
+            """UPDATE customers SET extra_data = json_set(extra_data, '$.won_at', datetime('now')),
+               updated_at = CURRENT_TIMESTAMP
+               WHERE id = (SELECT customer_id FROM conversations WHERE id = ?)""",
+            [conversation_id],
+        )
+    conn.commit()
+    conv = conn.execute("SELECT * FROM conversations WHERE id = ?", [conversation_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(conv)).model_dump()
+
+
+@router.post("/{conversation_id}/regenerate")
+def regenerate_reply(conversation_id: int):
+    """Regenerate the last AI reply."""
+    conn = get_db()
+    conv = conn.execute("SELECT * FROM conversations WHERE id = ?", [conversation_id]).fetchone()
+    if not conv:
+        conn.close()
+        return {"code": 4004, "message": "Conversation not found", "data": None}
+
+    # Get messages except last assistant message
+    messages = conn.execute(
+        "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at",
+        [conversation_id],
+    ).fetchall()
+    history = [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    # Remove last assistant message, keep user message at end
+    if history and history[-1]["role"] == "assistant":
+        history.pop()
+    if history and history[-1]["role"] == "user":
+        last_user_msg = history[-1]["content"]
+    else:
+        conn.close()
+        return {"code": 4000, "message": "No user message to regenerate from", "data": None}
+
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [conv["customer_id"]]).fetchone()
+    customer_profile = customer["profile"] if customer and customer["profile"] else ""
+
+    # RAG search
+    knowledge_items = conn.execute(
+        "SELECT title, content FROM knowledge WHERE id IN (SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ?) LIMIT 5",
+        [last_user_msg],
+    ).fetchall()
+    kn_context = "\n".join(f"# {k['title']}\n{k['content'][:300]}" for k in knowledge_items) if knowledge_items else ""
+
+    ai_reply = asyncio.new_event_loop().run_until_complete(
+        ai_provider.generate_reply(
+            user_message=last_user_msg,
+            conversation_history=history[:-1],
+            knowledge_context=kn_context,
+            customer_profile=customer_profile,
+        )
+    )
+
+    conn.execute(
+        "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)",
+        [conversation_id, ai_reply],
+    )
+    conn.commit()
+    new_msg = conn.execute(
+        "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1",
+        [conversation_id],
+    ).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(new_msg)).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/commission.py << 'EOF'
+"""提成计算 API — 跳点制度 / 期数调整 / 破价调整"""
+
+from fastapi import APIRouter
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+
+# 跳点档位: (上限, 提成比例%)
+COMMISSION_TIERS = [
+    (4500, 25),
+    (6500, 30),
+    (10000, 40),
+    (14000, 50),
+    (20000, 60),
+    (30000, 70),
+]
+
+
+def calc_commission(monthly_total: float, rental_period: int, price_tier: str) -> float:
+    """计算单笔报价的提成金额"""
+    # 找到当前档位的提成比例
+    rate = 25  # default
+    for cap, r in COMMISSION_TIERS:
+        if monthly_total <= cap:
+            rate = r
+            break
+    else:
+        rate = 70  # 30000+
+
+    commission = monthly_total * (rate / 100)
+
+    # 三期提成减半
+    if rental_period <= 3:
+        commission *= 0.5
+
+    # 破价成交提成减半
+    if price_tier == "promo":
+        commission *= 0.5
+
+    return commission
+
+
+@router.get("/my")
+def my_commission(user_id: int = 1):
+    """当前用户的提成数据"""
+    conn = get_db()
+
+    # 本月所有报价单
+    quotes = conn.execute("""
+        SELECT q.id, q.total_amount, q.quoter_name,
+               qi.monthly_rental_price, qi.rental_period, qi.price_tier, qi.quantity, qi.subtotal
+        FROM quotes q
+        JOIN quote_items qi ON qi.quote_id = q.id
+        WHERE q.quoter_name = (SELECT name FROM users WHERE id = ?)
+          AND strftime('%Y-%m', q.created_at) = strftime('%Y-%m', 'now')
+    """, [user_id]).fetchall()
+
+    total_monthly = 0.0
+    total_commission = 0.0
+    quote_monthly = 0.0
+    quote_commission = 0.0
+    details = []
+
+    for row in quotes:
+        monthly = (row["monthly_rental_price"] or 0) * (row["quantity"] or 0)
+        total_monthly += monthly
+        quote_monthly += monthly
+        comm = calc_commission(monthly, row["rental_period"] or 6, row["price_tier"] or "original")
+        total_commission += comm
+        quote_commission += comm
+        details.append({
+            "quote_id": row["id"],
+            "product_monthly": monthly,
+            "rental_period": row["rental_period"],
+            "price_tier": row["price_tier"],
+            "commission": round(comm, 2),
+        })
+
+    # Performance records for this month (also contribute to commission)
+    perf_rows = conn.execute("""
+        SELECT id, amount, unit_price, quantity, rental_period, title
+        FROM performance_records
+        WHERE user_id = ? AND strftime('%Y-%m', deal_date) = strftime('%Y-%m', 'now')
+    """, [user_id]).fetchall()
+
+    perf_monthly = 0.0
+    perf_commission = 0.0
+    for row in perf_rows:
+        monthly = (row["unit_price"] or 0) * (row["quantity"] or 1)
+        total_monthly += monthly
+        perf_monthly += monthly
+        comm = calc_commission(monthly, row["rental_period"] or 6, "original")
+        total_commission += comm
+        perf_commission += comm
+        details.append({
+            "performance_id": row["id"],
+            "product_monthly": monthly,
+            "rental_period": row["rental_period"],
+            "price_tier": "original",
+            "commission": round(comm, 2),
+        })
+
+    # 找到当前档位和下一个档位
+    current_rate = 25
+    next_tier = None
+    for cap, rate in COMMISSION_TIERS:
+        if total_monthly <= cap:
+            current_rate = rate
+            next_tier = {"target": cap, "rate": rate, "diff": round(cap - total_monthly, 2), "extra_income": round((cap - total_monthly) * (rate / 100), 2)}
+            break
+    else:
+        current_rate = 70
+        next_tier = None  # 已到最高档
+
+    # Projected: estimate from A/B grade customers with active conversations
+    projected = conn.execute("""
+        SELECT COUNT(*) as cnt, COALESCE(AVG(c.extra_data), '{}') as extra
+        FROM customers c
+        JOIN conversations cv ON cv.customer_id = c.id
+        WHERE c.owner_id = ? AND c.grade IN ('A','B') AND cv.status = 'active'
+    """, [user_id]).fetchone()
+
+    projected_monthly = 0.0
+    if projected and projected["cnt"] > 0:
+        projected_monthly = projected["cnt"] * 2000  # estimate ¥2000/month per high-intent customer
+
+    projected_commission = 0.0
+    # Apply current tier rate to projected
+    proj_rate = current_rate / 100
+    if total_monthly + projected_monthly > 0:
+        combined = total_monthly + projected_monthly
+        for cap, rate in COMMISSION_TIERS:
+            if combined <= cap:
+                proj_rate = rate / 100
+                break
+        else:
+            proj_rate = 0.7
+    projected_commission = round(projected_monthly * proj_rate, 2)
+
+    conn.close()
+    return ApiResponse(data={
+        "total_monthly": round(total_monthly, 2),
+        "total_commission": round(total_commission, 2),
+        "projected_monthly": round(projected_monthly, 2),
+        "projected_commission": projected_commission,
+        "expected_total": round(total_commission + projected_commission, 2),
+        "current_rate": current_rate,
+        "current_tier_index": next((i for i, (cap, _) in enumerate(COMMISSION_TIERS) if total_monthly <= cap), len(COMMISSION_TIERS)),
+        "next_tier": next_tier,
+        "tiers": [{"cap": cap, "rate": rate} for cap, rate in COMMISSION_TIERS],
+        "details": details,
+        "sources": {
+            "quotes": {"monthly": round(quote_monthly, 2), "commission": round(quote_commission, 2)},
+            "performance": {"monthly": round(perf_monthly, 2), "commission": round(perf_commission, 2)},
+        },
+    }).model_dump()
+EOF
+echo "[OK] Group 4/10 complete"

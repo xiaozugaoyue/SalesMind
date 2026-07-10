@@ -1,0 +1,8 @@
+{
+  "name": "era",
+  "version": "12.1.0",
+  "description": "A modern Electron application starter kit with React, Vite, TypeScript, Shadcn UI and TailwindCSS",
+  "main": "./out/main/bridge.mjs",
+  "license": "MIT",
+  "author": { "name": "Guasam", "url": "https://github.com/guasam" }
+}

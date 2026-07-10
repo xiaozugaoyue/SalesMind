@@ -1,0 +1,221 @@
+# Group 10/10 - 3 files, ~7711 bytes
+# Files: api/settings_api.py, api/share_api.py, api/users.py
+cd /opt/salesmind
+mkdir -p backend/api
+cat > backend/api/settings_api.py << 'EOF'
+"""Settings API — simple OpenAI-compatible AI config."""
+
+import json, os, httpx
+from fastapi import APIRouter
+from pydantic import BaseModel
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+SETTINGS_FILE = os.path.join(os.path.dirname(__file__), '..', 'settings.json')
+
+DEFAULT = {
+    "chat_base_url": "https://api.deepseek.com/v1", "chat_api_key": "", "chat_model": "deepseek-chat",
+    "analyze_base_url": "https://api.deepseek.com/v1", "analyze_api_key": "", "analyze_model": "deepseek-chat",
+    "knowledge_base_url": "https://api.deepseek.com/v1", "knowledge_api_key": "", "knowledge_model": "deepseek-chat",
+}
+
+def read_settings():
+    if os.path.exists(SETTINGS_FILE):
+        with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            for k, v in DEFAULT.items():
+                if k not in data: data[k] = v
+            return data
+    return dict(DEFAULT)
+
+def write_settings(data):
+    with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+@router.get("/ai")
+def get_ai_settings():
+    return ApiResponse(data=read_settings()).model_dump()
+
+class AiConfigUpdate(BaseModel):
+    chat_base_url: str = ""
+    chat_api_key: str = ""
+    chat_model: str = ""
+    analyze_base_url: str = ""
+    analyze_api_key: str = ""
+    analyze_model: str = ""
+    knowledge_base_url: str = ""
+    knowledge_api_key: str = ""
+    knowledge_model: str = ""
+
+@router.put("/ai")
+def update_ai_settings(body: AiConfigUpdate):
+    s = read_settings()
+    for k, v in body.model_dump().items():
+        if v: s[k] = v
+    write_settings(s)
+    return ApiResponse(data=s, message="已保存，重启后端生效").model_dump()
+
+class FetchRequest(BaseModel):
+    api_key: str
+    base_url: str
+
+@router.post("/ai/fetch-models")
+def fetch_models(body: FetchRequest):
+    url = body.base_url.rstrip('/') + "/models"
+    try:
+        resp = httpx.get(url, headers={"Authorization": f"Bearer {body.api_key}"}, timeout=10.0)
+        if resp.status_code == 200:
+            data = resp.json()
+            models = [m["id"] for m in data.get("data", []) if m.get("id")]
+            models.sort()
+            return ApiResponse(data=models[:200]).model_dump()
+        return ApiResponse(data=[], message=f"HTTP {resp.status_code}: {resp.text[:200]}").model_dump()
+    except Exception as e:
+        return ApiResponse(data=[], message=str(e)).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/share_api.py << 'EOF'
+"""共享板块 API — 灵感 / 方法 / 商机分享"""
+
+import json
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData
+
+router = APIRouter()
+
+@router.get("/posts")
+def list_posts(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), category: str = Query("")):
+    conn = get_db()
+    where = "1=1"
+    params = []
+    if category: where += " AND category=?"; params.append(category)
+    total = conn.execute(f"SELECT COUNT(*) FROM shared_posts WHERE {where}", params).fetchone()[0]
+    items = conn.execute(f"""
+        SELECT sp.*, u.name as author_name FROM shared_posts sp
+        LEFT JOIN users u ON sp.user_id = u.id
+        WHERE {where} ORDER BY sp.created_at DESC LIMIT ? OFFSET ?
+    """, params + [page_size, (page-1)*page_size]).fetchall()
+    conn.close()
+    return ApiResponse(data=PaginatedData(
+        items=[dict(r) for r in items], total=total, page=page, page_size=page_size
+    ).model_dump()).model_dump()
+
+@router.post("/posts")
+def create_post(user_id: int = 1, title: str = "", content: str = "", category: str = "tips", tags: str = "[]"):
+    conn = get_db()
+    c = conn.execute("INSERT INTO shared_posts (user_id,title,content,category,tags) VALUES (?,?,?,?,?)",
+                     [user_id, title, content, category, tags])
+    conn.commit(); conn.close()
+    return ApiResponse(data={"id": c.lastrowid}, message="分享成功").model_dump()
+
+@router.post("/posts/{post_id}/like")
+def like_post(post_id: int):
+    conn = get_db()
+    conn.execute("UPDATE shared_posts SET likes = likes + 1 WHERE id=?", [post_id])
+    conn.commit(); conn.close()
+    return ApiResponse(message="点赞成功").model_dump()
+
+@router.get("/wordcloud")
+def wordcloud():
+    """获取词云数据"""
+    conn = get_db()
+    words = []
+    # Extract tags from all posts
+    rows = conn.execute("SELECT tags FROM shared_posts").fetchall()
+    for r in rows:
+        try:
+            tags = json.loads(r["tags"])
+            for t in tags: words.append(t)
+        except: pass
+    # Add some fixed keywords
+    words += ["租赁", "销售", "AI", "成交", "客户", "方案", "报价", "跟进", "商机", "合作", "话术", "效率", "转化", "大单"]
+    from collections import Counter
+    wc = [{"text": w, "weight": c} for w, c in Counter(words).most_common(30)]
+    conn.close()
+    return ApiResponse(data=wc).model_dump()
+
+
+@router.get("/posts/{post_id}/comments")
+def get_comments(post_id: int):
+    conn = get_db()
+    items = conn.execute("""
+        SELECT pc.*, u.name as author_name FROM post_comments pc
+        LEFT JOIN users u ON pc.user_id = u.id
+        WHERE pc.post_id = ? ORDER BY pc.created_at
+    """, [post_id]).fetchall()
+    conn.close()
+    return ApiResponse(data=[dict(r) for r in items]).model_dump()
+
+
+@router.post("/posts/{post_id}/comments")
+def add_comment(post_id: int, user_id: int = 1, content: str = ""):
+    if not content.strip(): return ApiResponse(code=4000, message="内容不能为空").model_dump()
+    conn = get_db()
+    c = conn.execute("INSERT INTO post_comments (post_id,user_id,content) VALUES (?,?,?)", [post_id, user_id, content])
+    conn.commit(); conn.close()
+    return ApiResponse(data={"id": c.lastrowid}, message="评论成功").model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/users.py << 'EOF'
+"""用户管理 API — 登录 / 个人信息 / 团队"""
+
+from fastapi import APIRouter
+from backend.database import get_db
+from backend.schemas import ApiResponse, LoginRequest, UserUpdate
+
+router = APIRouter()
+
+
+def row_to_dict(row) -> dict:
+    return dict(row) if row else {}
+
+
+@router.post("/login")
+def login(body: LoginRequest):
+    """Simple login (development only - no real auth)."""
+    conn = get_db()
+    user = conn.execute(
+        "SELECT * FROM users WHERE email = ?", [body.email]
+    ).fetchone()
+    conn.close()
+    if user:
+        return ApiResponse(data=row_to_dict(user), message="Login successful").model_dump()
+    return {"code": 4001, "message": "Invalid credentials", "data": None}
+
+
+@router.get("/me")
+def get_current_user():
+    """Get current user (returns admin for dev)."""
+    conn = get_db()
+    user = conn.execute("SELECT * FROM users WHERE id = 1").fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(user)).model_dump()
+
+
+@router.get("/team")
+def get_team():
+    """Get team members."""
+    conn = get_db()
+    members = conn.execute("SELECT * FROM users ORDER BY name").fetchall()
+    conn.close()
+    return ApiResponse(data=[row_to_dict(m) for m in members]).model_dump()
+
+
+@router.put("/{user_id}")
+def update_user(user_id: int, body: UserUpdate):
+    """Update user profile."""
+    conn = get_db()
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if not updates:
+        conn.close()
+        return {"code": 4000, "message": "No fields to update", "data": None}
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [user_id]
+    conn.execute(f"UPDATE users SET {set_clause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", values)
+    conn.commit()
+    user = conn.execute("SELECT * FROM users WHERE id = ?", [user_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(user)).model_dump()
+EOF
+echo "[OK] Group 10/10 complete"

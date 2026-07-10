@@ -1,0 +1,22 @@
+{
+  "name": "Love SalesWork - AI 智能销售助手",
+  "short_name": "Love SalesWork",
+  "description": "Love SalesWork — AI 智能销售助手 CRM",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F5F6FA",
+  "theme_color": "#4F6EF7",
+  "orientation": "landscape",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

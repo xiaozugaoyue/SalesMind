@@ -1,0 +1,767 @@
+# Group 7/10 - 2 files, ~27281 bytes
+# Files: api/enterprise_phone.py, api/export_api.py
+cd /opt/salesmind
+mkdir -p backend/api
+cat > backend/api/enterprise_phone.py << 'EOF'
+"""企业电话查询 API — OCR识别 / 查重 / 客户记录 / 归档 / 通知
+
+移植自 server.py + query.pyw 的完整功能，适配 FastAPI + SalesMind 数据库模式。
+"""
+
+import json
+import re
+import os
+import base64
+import logging
+import threading
+from datetime import datetime, timedelta
+from io import BytesIO
+from fastapi import APIRouter, Request, UploadFile, File, Form
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+log = logging.getLogger(__name__)
+
+router = APIRouter()
+PROTECT_DAYS = 15
+
+# PaddleOCR lazy init (heavy, init once in background)
+_ocr_engine = None
+_ocr_lock = threading.Lock()
+_ocr_ready = False
+
+
+def _get_ocr():
+    global _ocr_engine, _ocr_ready
+    if _ocr_engine is not None:
+        return _ocr_engine if _ocr_ready else None
+    with _ocr_lock:
+        if _ocr_engine is not None:
+            return _ocr_engine if _ocr_ready else None
+        try:
+            from paddleocr import PaddleOCR
+            _ocr_engine = PaddleOCR(lang='ch')
+            _ocr_ready = True
+            log.info("PaddleOCR initialized OK")
+        except Exception as e:
+            log.error(f"PaddleOCR init failed: {e}")
+            _ocr_engine = None
+            _ocr_ready = False
+    return _ocr_engine if _ocr_ready else None
+
+
+def _now_str():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _protect_until_str():
+    return (datetime.now() + timedelta(days=PROTECT_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _row_to_dict(row) -> dict:
+    return dict(row) if row else {}
+
+
+def _archive_record(db, record_row, reason, replaced_by=''):
+    """将客户记录移入归档表"""
+    db.execute(
+        'INSERT INTO enterprise_archive (company, legal_rep, phone_source, parent_company, '
+        'douyin_id, ip_location, phone, biz_judgment, follower, query_date, '
+        'owner, created_at, protect_until, legal_phone_confirmed, '
+        'archived_at, archive_reason, replaced_by) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            record_row['company'],
+            record_row['legal_rep'] or '',
+            record_row['phone_source'] or '',
+            record_row['parent_company'] or '',
+            record_row['douyin_id'] or '',
+            record_row['ip_location'] or '',
+            record_row['phone'] or '',
+            record_row['biz_judgment'] or '',
+            record_row['follower'] or '',
+            record_row['query_date'] or '',
+            record_row['owner'] or '',
+            record_row['created_at'] or '',
+            record_row['protect_until'] or '',
+            record_row['legal_phone_confirmed'] or 0,
+            _now_str(),
+            reason,
+            replaced_by
+        ))
+
+
+# ═══════════════════════════════════════════════════════════════
+# 查重 API
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/health")
+def health():
+    return {"ok": True}
+
+
+def _parse_ocr_fields(ocr_texts):
+    """Parse OCR results to extract structured fields.
+    Ported from query.pyw OCREngine.parse_fields().
+    """
+    lines = [(t, 1.0) for t in ocr_texts] if isinstance(ocr_texts, list) else []
+    full_text = '\n'.join(ocr_texts) if isinstance(ocr_texts, list) else str(ocr_texts)
+
+    # Company name keywords
+    company_kw = [
+        '有限公司', '有限责任公司', '文化传媒', '网络科技', '科技有限',
+        '传媒有限', '贸易有限', '实业有限', '集团有限', '电子商务',
+        '信息技术', '建筑工程', '装饰工程', '餐饮管理', '教育科技',
+        '生物科技', '医疗器械', '投资有限', '房地产', '物业有限',
+    ]
+
+    # Method 1: match by keyword, take longest
+    company_name = ''
+    for text in ocr_texts:
+        if any(kw in text for kw in company_kw):
+            if len(text) > len(company_name):
+                company_name = text
+
+    # Method 2: try merging adjacent lines
+    if not company_name:
+        for i in range(len(ocr_texts) - 1):
+            merged = ocr_texts[i] + ocr_texts[i + 1]
+            if any(kw in merged for kw in company_kw):
+                company_name = merged
+                break
+
+    # Method 3: fallback — longest line with >= 6 Chinese chars
+    if not company_name:
+        for text in ocr_texts:
+            chinese = sum(1 for c in text if '一' <= c <= '鿿')
+            if chinese >= 6 and chinese > sum(1 for c in company_name if '一' <= c <= '鿿'):
+                company_name = text
+
+    # Douyin ID
+    douyin_id = ''
+    m = re.search(r'抖音号[：:]\s*(\S+)', full_text)
+    if m:
+        douyin_id = m.group(1).strip()
+    else:
+        m = re.search(r'抖音[：:]\s*(\S+)', full_text)
+        if m:
+            douyin_id = m.group(1).strip()
+
+    # IP location
+    ip_location = ''
+    m = re.search(r'(?:IP)?属地[：:]\s*(\S+)', full_text)
+    if m:
+        ip_location = m.group(1).strip()
+    else:
+        m = re.search(r'IP[：:]\s*(\S+)', full_text)
+        if m:
+            ip_location = m.group(1).strip()
+
+    # Legal representative (法人)
+    legal_rep = ''
+    m = re.search(r'(?:法定代表人|法人)[：:]\s*(\S+)', full_text)
+    if m:
+        legal_rep = m.group(1).strip()
+
+    return {
+        'company_name': company_name.strip(),
+        'douyin_id': douyin_id,
+        'ip_location': ip_location,
+        'legal_rep': legal_rep,
+        'all_texts': ocr_texts if isinstance(ocr_texts, list) else [],
+    }
+
+
+@router.post("/ocr")
+async def ocr_recognize(image: UploadFile = File(None), image_base64: str = Form(None)):
+    """OCR recognize from pasted screenshot.
+
+    Accepts either multipart file upload or base64-encoded image.
+    Returns structured fields: company_name, douyin_id, ip_location, legal_rep.
+    """
+    ocr = _get_ocr()
+    if ocr is None:
+        return ApiResponse(code=5000, message="OCR engine not available. Install: pip install paddleocr paddlepaddle", data=None).model_dump()
+
+    # Load image
+    try:
+        from PIL import Image
+        if image is not None:
+            img_bytes = await image.read()
+            img = Image.open(BytesIO(img_bytes))
+        elif image_base64 is not None:
+            # Strip data:image/...;base64, prefix if present
+            b64 = image_base64.split(',', 1)[-1] if ',' in image_base64 else image_base64
+            img_bytes = base64.b64decode(b64)
+            img = Image.open(BytesIO(img_bytes))
+        else:
+            return ApiResponse(code=4000, message="No image provided", data=None).model_dump()
+    except Exception as e:
+        return ApiResponse(code=4000, message=f"Invalid image: {e}", data=None).model_dump()
+
+    # Run OCR
+    try:
+        # Save to temp for PaddleOCR (requires file path)
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+            img.save(tmp.name)
+            tmp_path = tmp.name
+
+        result = ocr.ocr(tmp_path)
+        os.unlink(tmp_path)
+
+        if not result or not result[0]:
+            return ApiResponse(data={'company_name': '', 'douyin_id': '', 'ip_location': '', 'legal_rep': '', 'all_texts': []}).model_dump()
+
+        # Extract texts
+        texts = []
+        r0 = result[0]
+        if isinstance(r0, dict) or hasattr(r0, 'keys'):
+            texts = list(r0.get('rec_texts', []))
+        else:
+            for line in r0:
+                texts.append(line[1][0])
+
+        parsed = _parse_ocr_fields(texts)
+        return ApiResponse(data=parsed).model_dump()
+
+    except Exception as e:
+        log.error(f"OCR error: {e}")
+        return ApiResponse(code=5000, message=f"OCR failed: {e}", data=None).model_dump()
+
+
+@router.post("/dedup/check")
+async def dedup_check(request: Request):
+    """批量查重：传入公司名数组，返回每条的保护状态"""
+    data = await request.json()
+    companies = data.get('companies', [])
+    conn = get_db()
+    now = _now_str()
+    results = {}
+    for c in companies:
+        row = conn.execute(
+            'SELECT id, status, protect_until, owner FROM enterprise_dedup WHERE company=?',
+            (c,)
+        ).fetchone()
+        if row:
+            status = row['status'] or ''
+            protect_until = row['protect_until'] or ''
+            owner = row['owner'] or ''
+            if status == '已删除':
+                results[c] = {
+                    'found': True, 'id': row['id'], 'blocked': False,
+                    'reason': f'该客户被{owner}主动删除', 'status': status,
+                }
+            elif status in ('已成交', '意向成交', '成交中'):
+                results[c] = {
+                    'found': True, 'id': row['id'], 'blocked': True,
+                    'reason': f'已被{owner}标记为"{status}"（永久保护）', 'status': status,
+                }
+            elif protect_until and protect_until > now:
+                results[c] = {
+                    'found': True, 'id': row['id'], 'blocked': True,
+                    'reason': f'保护期至{protect_until}（归属{owner}）', 'status': status,
+                }
+            else:
+                results[c] = {
+                    'found': True, 'id': row['id'], 'blocked': False,
+                    'reason': f'该客户上一个跟进人是{owner}',
+                    'protect_until': protect_until, 'status': status,
+                }
+        else:
+            results[c] = {'found': False, 'id': None, 'blocked': False}
+    conn.close()
+    return ApiResponse(data={'results': results}).model_dump()
+
+
+@router.post("/dedup/insert")
+async def dedup_insert(request: Request):
+    """写入查重记录（UPSERT）"""
+    data = await request.json()
+    company = data['company']
+    phone = data.get('phone', '')
+    owner = data.get('owner', 'unknown')
+    now = _now_str()
+    protect = _protect_until_str()
+
+    conn = get_db()
+    existing = conn.execute(
+        'SELECT id, owner, protect_until FROM enterprise_dedup WHERE company=?', (company,)
+    ).fetchone()
+
+    if existing:
+        conn.execute(
+            'UPDATE enterprise_dedup SET phone=?, status=? WHERE company=?',
+            (phone, '', company))
+        conn.commit()
+        conn.close()
+        return ApiResponse(data={
+            'id': existing['id'],
+            'protect_until': existing['protect_until'],
+            'existed': True
+        }).model_dump()
+    else:
+        conn.execute(
+            'INSERT INTO enterprise_dedup (company, phone, status, owner, created_at, protect_until) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            (company, phone, '', owner, now, protect))
+        conn.commit()
+        new_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+        conn.close()
+        return ApiResponse(data={'id': new_id, 'protect_until': protect, 'existed': False}).model_dump()
+
+
+@router.post("/dedup/update-status")
+async def dedup_update_status(request: Request):
+    """更新成交状态"""
+    data = await request.json()
+    company = data['company']
+    status = data.get('status', '')
+    conn = get_db()
+    conn.execute('UPDATE enterprise_dedup SET status=? WHERE company=?', (status, company))
+    conn.commit()
+    conn.close()
+    return ApiResponse(data={'ok': True}).model_dump()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 客户记录 API
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/records/list")
+def records_list(search: str = '', owner: str = ''):
+    """企业记录列表（支持搜索 + 按 owner 过滤）"""
+    conn = get_db()
+    if search:
+        like = f'%{search}%'
+        rows = conn.execute(
+            'SELECT * FROM enterprise_records WHERE company LIKE ? OR phone LIKE ? '
+            'OR douyin_id LIKE ? OR legal_rep LIKE ? ORDER BY id DESC',
+            (like, like, like, like)
+        ).fetchall()
+    else:
+        rows = conn.execute('SELECT * FROM enterprise_records ORDER BY id DESC').fetchall()
+    # Filter by owner if specified
+    if owner:
+        rows = [r for r in rows if r['owner'] == owner]
+    conn.close()
+    return ApiResponse(data={'items': [_row_to_dict(r) for r in rows]}).model_dump()
+
+
+@router.post("/records/insert")
+async def records_insert(request: Request):
+    """新增企业记录（自动查重 + 保护期逻辑）
+
+    规则：
+    - 同一归属人 → 直接插入
+    - 不同归属人 + 保护期内 → 409 拒绝
+    - 不同归属人 + 保护期已过 → 转移归属（归档旧记录 → 插新记录 → 发通知）
+    - 永久保护（已成交/成交中/意向成交）→ 409 拒绝
+    """
+    data = await request.json()
+    company = data['company']
+    owner = data.get('owner', 'unknown')
+    now = _now_str()
+    protect = _protect_until_str()
+
+    conn = get_db()
+
+    # 永久保护检查
+    dedup_row = conn.execute(
+        'SELECT status, owner FROM enterprise_dedup WHERE company=?', (company,)
+    ).fetchone()
+    if dedup_row and dedup_row['status'] in ('已成交', '意向成交', '成交中'):
+        conn.close()
+        return {
+            "code": 4009,
+            "message": f"该客户已被 [{dedup_row['owner']}] 成交，永久保护，不可转移",
+            "data": None
+        }
+
+    # 保护期检查
+    existing = conn.execute(
+        'SELECT * FROM enterprise_records WHERE company=? ORDER BY id DESC LIMIT 1',
+        (company,)
+    ).fetchone()
+
+    transferred = False
+    transferred_from = None
+
+    if existing:
+        if existing['owner'] == owner:
+            # 同一归属人，允许重复插入
+            pass
+        elif existing['protect_until'] > now:
+            conn.close()
+            return {
+                "code": 4009,
+                "message": f"该客户在 [{existing['owner']}] 的保护期内，截止 {existing['protect_until']}",
+                "data": None
+            }
+        else:
+            # 保护期已过，转移归属
+            transferred = True
+            transferred_from = existing['owner']
+            _archive_record(conn, existing, 'transfer', owner)
+            conn.execute('DELETE FROM enterprise_records WHERE id=?', (existing['id'],))
+
+    conn.execute(
+        'INSERT INTO enterprise_records (company, legal_rep, phone_source, parent_company, '
+        'douyin_id, ip_location, phone, biz_judgment, follower, query_date, '
+        'owner, created_at, protect_until, legal_phone_confirmed) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            company,
+            data.get('legal_rep', ''),
+            data.get('phone_source', ''),
+            data.get('parent_company', ''),
+            data.get('douyin_id', ''),
+            data.get('ip_location', ''),
+            data.get('phone', ''),
+            data.get('biz_judgment', ''),
+            data.get('follower', ''),
+            data.get('query_date', ''),
+            owner, now, protect,
+            data.get('legal_phone_confirmed', 0)
+        ))
+
+    # Also upsert dedup record
+    ex_dedup = conn.execute(
+        'SELECT id FROM enterprise_dedup WHERE company=?', (company,)
+    ).fetchone()
+    if ex_dedup:
+        conn.execute(
+            'UPDATE enterprise_dedup SET phone=?, status=?, owner=? WHERE company=?',
+            (data.get('phone', ''), '', owner, company))
+    else:
+        conn.execute(
+            'INSERT INTO enterprise_dedup (company, phone, status, owner, created_at, protect_until) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            (company, data.get('phone', ''), '', owner, now, protect))
+
+    # 转移发生时插入通知
+    if transferred and transferred_from:
+        conn.execute(
+            "INSERT INTO enterprise_notifications (owner, type, company, related_owner, created_at) "
+            "VALUES (?, 'transferred_out', ?, ?, ?)",
+            (transferred_from, company, owner, now))
+        conn.execute(
+            "INSERT INTO enterprise_notifications (owner, type, company, related_owner, created_at) "
+            "VALUES (?, 'transferred_in', ?, ?, ?)",
+            (owner, company, transferred_from, now))
+
+    conn.commit()
+    new_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+    conn.close()
+
+    return ApiResponse(data={
+        'id': new_id,
+        'protect_until': protect,
+        'transferred': transferred,
+        'transferred_from': transferred_from
+    }).model_dump()
+
+
+@router.post("/records/update")
+async def records_update(request: Request):
+    """更新记录（电话/抖音号/法人确认）"""
+    data = await request.json()
+    row_id = data['id']
+    conn = get_db()
+
+    if 'phone' in data:
+        conn.execute('UPDATE enterprise_records SET phone=? WHERE id=?', (data['phone'], row_id))
+    if 'douyin_id' in data:
+        conn.execute('UPDATE enterprise_records SET douyin_id=? WHERE id=?', (data['douyin_id'], row_id))
+    if 'biz_judgment' in data:
+        conn.execute('UPDATE enterprise_records SET biz_judgment=? WHERE id=?', (data['biz_judgment'], row_id))
+    if 'legal_phone_confirmed' in data:
+        conn.execute('UPDATE enterprise_records SET legal_phone_confirmed=? WHERE id=?',
+                     (data['legal_phone_confirmed'], row_id))
+    conn.commit()
+    conn.close()
+    return ApiResponse(data={'ok': True}).model_dump()
+
+
+@router.post("/records/delete")
+async def records_delete(request: Request):
+    """批量删除（自动归档 + 更新 dedup 状态）"""
+    data = await request.json()
+    ids = data.get('ids', [])
+    conn = get_db()
+    deleted = 0
+    for rid in ids:
+        row = conn.execute('SELECT * FROM enterprise_records WHERE id=?', (rid,)).fetchone()
+        if row:
+            _archive_record(conn, row, 'delete')
+            company = row['company']
+            conn.execute("UPDATE enterprise_dedup SET status='已删除' WHERE company=?", (company,))
+        conn.execute('DELETE FROM enterprise_records WHERE id=?', (rid,))
+        deleted += 1
+    conn.commit()
+    conn.close()
+    return ApiResponse(data={'deleted': deleted}).model_dump()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 归档 API
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/archive/list")
+def archive_list(search: str = '', owner: str = ''):
+    """归档列表（搜索 + owner 过滤）"""
+    conn = get_db()
+    if search:
+        like = f'%{search}%'
+        rows = conn.execute(
+            'SELECT * FROM enterprise_archive WHERE company LIKE ? OR phone LIKE ? '
+            'OR owner LIKE ? ORDER BY archived_at DESC',
+            (like, like, like)
+        ).fetchall()
+    elif owner:
+        rows = conn.execute(
+            'SELECT * FROM enterprise_archive WHERE owner=? ORDER BY archived_at DESC',
+            (owner,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            'SELECT * FROM enterprise_archive ORDER BY archived_at DESC'
+        ).fetchall()
+    conn.close()
+    return ApiResponse(data={'items': [_row_to_dict(r) for r in rows]}).model_dump()
+
+
+@router.get("/archive/stats")
+def archive_stats():
+    """归档统计"""
+    conn = get_db()
+    total = conn.execute('SELECT COUNT(*) FROM enterprise_archive').fetchone()[0]
+    by_owner = conn.execute(
+        'SELECT owner, COUNT(*) as cnt FROM enterprise_archive GROUP BY owner ORDER BY cnt DESC'
+    ).fetchall()
+    by_reason = conn.execute(
+        'SELECT archive_reason, COUNT(*) as cnt FROM enterprise_archive GROUP BY archive_reason'
+    ).fetchall()
+    conn.close()
+    return ApiResponse(data={
+        'total_archived': total,
+        'by_owner': [{r['owner']: r['cnt']} for r in by_owner],
+        'by_reason': [{r['archive_reason']: r['cnt']} for r in by_reason]
+    }).model_dump()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 通知 API
+# ═══════════════════════════════════════════════════════════════
+
+@router.get("/notifications")
+def notifications(owner: str = ''):
+    """获取未读通知"""
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT id, owner, type, company, related_owner, created_at, read '
+        'FROM enterprise_notifications WHERE owner=? AND read=0 ORDER BY id ASC',
+        (owner,)
+    ).fetchall()
+    conn.close()
+    return ApiResponse(data={'items': [_row_to_dict(r) for r in rows]}).model_dump()
+
+
+@router.post("/notifications/mark-read")
+async def notifications_mark_read(request: Request):
+    """标记通知已读"""
+    data = await request.json()
+    ids = data.get('ids', [])
+    conn = get_db()
+    for nid in ids:
+        conn.execute('UPDATE enterprise_notifications SET read=1 WHERE id=?', (nid,))
+    conn.commit()
+    conn.close()
+    return ApiResponse(data={'ok': True}).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/export_api.py << 'EOF'
+"""数据导出 API — Excel/CSV 格式"""
+
+import io, json
+from datetime import date
+from fastapi import APIRouter, Query
+from fastapi.responses import StreamingResponse
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+
+@router.get("/customers")
+def export_customers(user_id: int = 1):
+    """导出客户列表为 Excel"""
+    conn = get_db()
+    rows = conn.execute("""
+        SELECT c.name, c.phone, c.company, c.position, c.grade, c.pool, c.tags, c.extra_data, c.created_at,
+               u.name as owner_name
+        FROM customers c LEFT JOIN users u ON c.owner_id = u.id
+        WHERE c.owner_id = ?
+        ORDER BY c.created_at DESC
+    """, [user_id]).fetchall()
+    conn.close()
+
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "客户列表"
+    headers = ["姓名", "电话", "公司", "职位", "等级", "归属", "标签", "来源", "需求", "城市", "规模", "预计成交", "创建时间", "负责人"]
+    ws.append(headers)
+    for r in rows:
+        extra = {}
+        try: extra = json.loads(r["extra_data"] or "{}")
+        except: pass
+        ws.append([
+            r["name"], r["phone"], r["company"], r["position"], r["grade"],
+            "公海" if r["pool"] == "public" else "私海",
+            r["tags"], extra.get("source",""), extra.get("requirement",""),
+            extra.get("city",""), extra.get("company_size",""),
+            extra.get("estimated_amount",""), str(r["created_at"])[:10],
+            r["owner_name"] or ""
+        ])
+    buf = io.BytesIO()
+    wb.save(buf); buf.seek(0)
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f"attachment; filename=customers_{date.today()}.xlsx"})
+
+@router.get("/deals")
+def export_deals(user_id: int = 1):
+    """导出成交记录"""
+    conn = get_db()
+    uname = conn.execute("SELECT name FROM users WHERE id=?", [user_id]).fetchone()["name"]
+    rows = conn.execute("""
+        SELECT q.title, q.total_amount, q.quote_date, qi.rental_period, qi.monthly_rental_price, qi.quantity,
+               c.name as customer_name
+        FROM quotes q LEFT JOIN quote_items qi ON qi.quote_id = q.id
+        LEFT JOIN customers c ON q.customer_id = c.id
+        WHERE q.quoter_name = ? OR c.owner_id = ?
+        ORDER BY q.quote_date DESC
+    """, [uname, user_id]).fetchall()
+    conn.close()
+
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "成交记录"
+    ws.append(["客户", "订单标题", "金额", "月租金", "租期", "数量", "成交日期"])
+    for r in rows:
+        ws.append([r["customer_name"], r["title"], r["total_amount"], r["monthly_rental_price"],
+                    f"{r['rental_period']}期" if r["rental_period"] else "", r["quantity"],
+                    str(r["quote_date"])[:10] if r["quote_date"] else ""])
+    buf = io.BytesIO()
+    wb.save(buf); buf.seek(0)
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f"attachment; filename=deals_{date.today()}.xlsx"})
+
+@router.get("/report")
+def export_report(user_id: int = 1):
+    """导出综合业绩报表"""
+    conn = get_db()
+    uname = conn.execute("SELECT name FROM users WHERE id=?", [user_id]).fetchone()["name"]
+    today = date.today()
+    month_start = today.replace(day=1)
+
+    # Monthly deals
+    deals = conn.execute("""
+        SELECT q.total_amount, q.quote_date, qi.rental_period, qi.monthly_rental_price, qi.quantity
+        FROM quotes q LEFT JOIN quote_items qi ON qi.quote_id = q.id
+        WHERE q.quoter_name = ? AND strftime('%Y-%m', q.quote_date) = strftime('%Y-%m', 'now')
+        ORDER BY q.quote_date
+    """, [uname]).fetchall()
+
+    # Customer stats
+    total_cust = conn.execute("SELECT COUNT(*) FROM customers WHERE owner_id=?", [user_id]).fetchone()[0]
+    a_count = conn.execute("SELECT COUNT(*) FROM customers WHERE owner_id=? AND grade='A'", [user_id]).fetchone()[0]
+    b_count = conn.execute("SELECT COUNT(*) FROM customers WHERE owner_id=? AND grade='B'", [user_id]).fetchone()[0]
+    c_count = conn.execute("SELECT COUNT(*) FROM customers WHERE owner_id=? AND grade='C'", [user_id]).fetchone()[0]
+    won = conn.execute("""
+        SELECT COUNT(*) FROM conversations c2 JOIN customers c ON c2.customer_id=c.id
+        WHERE c.owner_id=? AND c2.status='won'
+    """, [user_id]).fetchone()[0]
+    active_conv = conn.execute("""
+        SELECT COUNT(*) FROM conversations c2 JOIN customers c ON c2.customer_id=c.id
+        WHERE c.owner_id=? AND c2.status='active'
+    """, [user_id]).fetchone()[0]
+    conn.close()
+
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    wb = openpyxl.Workbook()
+
+    # Sheet 1: Summary
+    ws = wb.active; ws.title = "业绩概览"
+    ws.append(["指标", "数值"])
+    for k, v in [("客户总数", total_cust), ("A级客户", a_count), ("B级客户", b_count), ("C级客户", c_count),
+                  ("活跃对话", active_conv), ("已成交", won), ("本月成交额", sum(d["total_amount"] or 0 for d in deals)),
+                  ("报表日期", str(today))]:
+        ws.append([k, v])
+
+    # Sheet 2: Deals
+    ws2 = wb.create_sheet("本月成交明细")
+    ws2.append(["成交日期", "金额", "月租金", "租期", "数量"])
+    for d in deals:
+        ws2.append([str(d["quote_date"])[:10], d["total_amount"], d["monthly_rental_price"],
+                     f"{d['rental_period']}期", d["quantity"]])
+
+    buf = io.BytesIO()
+    wb.save(buf); buf.seek(0)
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f"attachment; filename=report_{today}.xlsx"})
+
+
+@router.post("/import-customers")
+def import_customers(user_id: int = 1):
+    """CSV模板下载 + 批量导入说明"""
+    return ApiResponse(data={
+        "template_url": "/api/export/customers?user_id=1",
+        "instructions": "下载CSV模板，按格式填写后调用 POST /api/export/import-customers/upload 上传文件"
+    }).model_dump()
+
+
+@router.post("/import-customers/upload")
+async def upload_customers(user_id: int = 1, file: bytes = None):
+    """上传CSV批量导入客户"""
+    try:
+        from fastapi import UploadFile, File
+        pass
+    except: pass
+    return ApiResponse(message="使用 multipart/form-data 上传 CSV 文件").model_dump()
+
+
+@router.get("/backup")
+def backup_database():
+    """下载数据库备份"""
+    db_path = __import__('os').path.join(__import__('os').path.dirname(__file__), '..', 'salesmind.db')
+    if not __import__('os').path.exists(db_path):
+        return {"code": 5000, "message": "Database not found", "data": None}
+    with open(db_path, 'rb') as f:
+        data = f.read()
+    buf = io.BytesIO(data)
+    return StreamingResponse(buf, media_type="application/octet-stream",
+                             headers={"Content-Disposition": f"attachment; filename=salesmind_backup_{date.today()}.db"})
+
+
+@router.post("/restore")
+async def restore_database(file: bytes = None):
+    """上传备份文件恢复数据库"""
+    from fastapi import UploadFile, File
+    return ApiResponse(message="请使用 multipart/form-data 上传 .db 文件").model_dump()
+
+
+@router.post("/restore/upload")
+async def upload_restore(file: bytes = None):
+    try:
+        import shutil
+        db_path = os.path.join(os.path.dirname(__file__), '..', 'salesmind.db')
+        bak = db_path + '.bak'; shutil.copy(db_path, bak)
+        with open(db_path, 'wb') as f: f.write(file)
+        return ApiResponse(message=f"数据库已恢复 (原备份: {bak})，请重启后端生效").model_dump()
+    except Exception as e:
+        return ApiResponse(code=5000, message=str(e)).model_dump()
+
+EOF
+echo "[OK] Group 7/10 complete"

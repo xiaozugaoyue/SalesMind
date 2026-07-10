@@ -1,0 +1,659 @@
+# Group 2/10 - 6 files, ~22472 bytes
+# Files: ai_provider.py, models.py, unified_queries.py, requirements.txt, api/__init__.py, api/activity.py
+cd /opt/salesmind
+mkdir -p backend
+cat > backend/ai_provider.py << 'EOF'
+"""AI Provider abstraction layer for SalesMind.
+
+Supports OpenAI-compatible APIs (Tongyi Qianwen, DeepSeek, Ollama, etc.).
+Configure via environment variables:
+    AI_API_KEY, AI_BASE_URL, AI_MODEL
+"""
+
+import os
+import json
+import httpx
+from typing import Optional
+
+# Read from settings.json first, fall back to env vars
+import os, json
+_settings = {}
+_settings_path = os.path.join(os.path.dirname(__file__), 'settings.json')
+if os.path.exists(_settings_path):
+    try:
+        with open(_settings_path, 'r', encoding='utf-8') as f:
+            _settings = json.load(f)
+    except: pass
+
+def _get_cfg(prefix):
+    """Get API config for a specific model slot."""
+    return {
+        "api_key": os.getenv(f"{prefix}_API_KEY") or _settings.get(f"{prefix}_api_key") or "",
+        "base_url": os.getenv(f"{prefix}_BASE_URL") or _settings.get(f"{prefix}_base_url") or "https://api.openai.com/v1",
+        "model": os.getenv(f"{prefix}_MODEL") or _settings.get(f"{prefix}_model") or "gpt-4o-mini",
+    }
+
+CHAT_CFG = _get_cfg("chat")
+ANALYZE_CFG = _get_cfg("analyze")
+KNOWLEDGE_CFG = _get_cfg("knowledge")
+
+SALES_SYSTEM_PROMPT = """你是一名专业销售顾问，你的任务是帮助销售人员与客户进行高效沟通。
+
+你的回复风格：
+- 专业、真诚、以客户为中心
+- 简洁有力，不啰嗦
+- 善于倾听客户需求，针对性推荐
+- 遇到价格等敏感问题时，先强调价值再谈价格
+- 保持积极但不激进
+
+当提供知识库上下文时，请结合其中的信息来增强你的回复。
+当提供客户画像时，请根据客户特征调整你的沟通风格。"""
+
+
+class AIProvider:
+    """Unified AI calling interface."""
+
+    def __init__(self, api_key: str = "", base_url: str = "", model: str = ""):
+        self.api_key = api_key or "sk-your-api-key"
+        self.base_url = base_url or "https://api.openai.com/v1"
+        self.model = model or "gpt-4o-mini"
+
+    async def _chat_completion(self, messages: list[dict], max_tokens: int = 1024) -> str:
+        """Make a chat completion request to the AI API."""
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.7,
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                return data["choices"][0]["message"]["content"]
+            except Exception as e:
+                return f"[AI Error: {str(e)}]"
+
+    async def generate_opening(self, client_info: dict) -> str:
+        """Generate an opening message for a new client."""
+        messages = [
+            {"role": "system", "content": SALES_SYSTEM_PROMPT},
+            {"role": "user", "content": f"""请为以下客户生成一段开场白。这是第一次联系，要简短有力，建立信任感。
+
+客户信息：
+- 姓名：{client_info.get('name', '未知')}
+- 公司：{client_info.get('company', '未知')}
+- 职位：{client_info.get('position', '未知')}
+- 电话：{client_info.get('phone', '未知')}
+
+要求：2-3句话，表明身份和来意，留下好的第一印象。"""},
+        ]
+        return await self._chat_completion(messages)
+
+    async def generate_reply(
+        self,
+        user_message: str,
+        conversation_history: list[dict],
+        knowledge_context: str = "",
+        customer_profile: str = "",
+        product_context: str = "",
+    ) -> str:
+        """Generate a reply message based on full context."""
+        system_parts = [SALES_SYSTEM_PROMPT]
+        if knowledge_context:
+            system_parts.append(f"\n\n【知识库参考】\n{knowledge_context}")
+        if customer_profile:
+            system_parts.append(f"\n\n【客户画像】\n{customer_profile}")
+        if product_context:
+            system_parts.append(f"\n\n【相关商品】\n{product_context}")
+
+        messages = [{"role": "system", "content": "\n".join(system_parts)}]
+        # Add recent conversation history (last 20 messages)
+        messages.extend(conversation_history[-20:])
+        messages.append({"role": "user", "content": user_message})
+
+        return await self._chat_completion(messages, max_tokens=512)
+
+    async def generate_profile(self, conversation_history: list[dict]) -> dict:
+        """Generate a customer profile from conversation history."""
+        history_text = "\n".join(
+            f"{m['role']}: {m['content']}" for m in conversation_history
+        )
+        messages = [
+            {"role": "system", "content": """你是一名客户分析专家。请根据对话历史分析客户特征。
+返回JSON格式（只返回JSON，不要其他内容）：
+{
+  "summary": "客户特征一句话总结",
+  "style": "客户沟通风格",
+  "concerns": ["关注点1", "关注点2"],
+  "objections": ["抗拒点1"],
+  "strategy": "建议跟进策略",
+  "personality": "性格特点"
+}"""},
+            {"role": "user", "content": f"对话历史：\n{history_text}"},
+        ]
+        response = await self._chat_completion(messages, max_tokens=512)
+        try:
+            # Extract JSON from response
+            start = response.find("{")
+            end = response.rfind("}") + 1
+            if start >= 0 and end > start:
+                return json.loads(response[start:end])
+        except json.JSONDecodeError:
+            pass
+        return {"summary": response, "style": "", "concerns": [], "objections": [], "strategy": "", "personality": ""}
+
+    async def auto_grade(self, profile: str, history_text: str) -> tuple[str, str]:
+        """Grade a customer A/B/C/D based on profile and conversation history."""
+        messages = [
+            {"role": "system", "content": """根据客户画像和对话历史，评估客户成交概率，给出等级。
+A级：高意向，本周可成交（明确购买意向、询问价格和采购流程）
+B级：有兴趣，需跟进（积极回应但还想对比）
+C级：潜在客户，需培育（有基本需求但暂无急迫性）
+D级：暂时无意向（明确拒绝、不回复、或只是看看）
+
+返回格式（只返回JSON）：
+{"grade": "A", "reason": "客户已明确表示这周要购买，正在询问付款方式"}"""},
+            {"role": "user", "content": f"客户画像：{profile}\n\n对话历史：{history_text}"},
+        ]
+        response = await self._chat_completion(messages, max_tokens=256)
+        try:
+            start = response.find("{")
+            end = response.rfind("}") + 1
+            if start >= 0 and end > start:
+                data = json.loads(response[start:end])
+                return data.get("grade", "C"), data.get("reason", "")
+        except json.JSONDecodeError:
+            pass
+        return "C", response
+
+    async def suggest_followup(self, conversation_history: list[dict]) -> str:
+        """Generate a follow-up suggestion."""
+        history_text = "\n".join(
+            f"{m['role']}: {m['content']}" for m in conversation_history[-10:]
+        )
+        messages = [
+            {"role": "system", "content": "根据对话历史，生成一段跟进话术建议。简洁有力，推动下一步行动。"},
+            {"role": "user", "content": f"对话历史：\n{history_text}"},
+        ]
+        return await self._chat_completion(messages, max_tokens=256)
+
+    async def search_relevant_knowledge(self, query: str, knowledge_items: list[dict]) -> list[dict]:
+        """Use AI to rank knowledge items by relevance to the query."""
+        if not knowledge_items:
+            return []
+        items_text = "\n---\n".join(
+            f"[{i}] {item['title']}: {item['content'][:200]}"
+            for i, item in enumerate(knowledge_items[:10])
+        )
+        messages = [
+            {"role": "system", "content": "从以下知识库中选出与查询最相关的项目。返回JSON数组，包含项目索引号。最多3个。只返回JSON。"},
+            {"role": "user", "content": f"查询：{query}\n\n知识库：\n{items_text}"},
+        ]
+        response = await self._chat_completion(messages, max_tokens=128)
+        try:
+            start = response.find("[")
+            end = response.rfind("]") + 1
+            if start >= 0 and end > start:
+                indices = json.loads(response[start:end])
+                return [knowledge_items[i] for i in indices if 0 <= i < len(knowledge_items)]
+        except (json.JSONDecodeError, IndexError):
+            pass
+        return knowledge_items[:3]
+
+
+# Global instances for each role
+chat_ai = AIProvider(CHAT_CFG["api_key"], CHAT_CFG["base_url"], CHAT_CFG["model"])
+analyze_ai = AIProvider(ANALYZE_CFG["api_key"], ANALYZE_CFG["base_url"], ANALYZE_CFG["model"])
+knowledge_ai = AIProvider(KNOWLEDGE_CFG["api_key"], KNOWLEDGE_CFG["base_url"], KNOWLEDGE_CFG["model"])
+
+# Backward compat
+ai_provider = chat_ai
+EOF
+mkdir -p backend
+cat > backend/models.py << 'EOF'
+"""Pydantic models for SalesMind data structures."""
+
+from pydantic import BaseModel, Field
+from typing import Optional
+from datetime import datetime
+
+
+# ── User ──
+class UserBase(BaseModel):
+    name: str
+    role: str = "sales"
+    team_id: int = 1
+    avatar: Optional[str] = None
+    email: Optional[str] = None
+
+
+class User(UserBase):
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+
+# ── Customer ──
+class CustomerBase(BaseModel):
+    name: str
+    phone: Optional[str] = None
+    company: Optional[str] = None
+    position: Optional[str] = None
+    grade: str = "C"
+    profile: Optional[str] = None
+    tags: str = "[]"
+    pool: str = "private"
+    owner_id: Optional[int] = None
+    extra_data: str = "{}"
+
+
+class Customer(CustomerBase):
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+
+# ── Conversation ──
+class ConversationBase(BaseModel):
+    customer_id: int
+    title: str
+    status: str = "active"
+    context: str = "{}"
+
+
+class Conversation(ConversationBase):
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+
+# ── Message ──
+class MessageBase(BaseModel):
+    conversation_id: int
+    role: str
+    content: str
+
+
+class Message(MessageBase):
+    id: int
+    edited: int = 0
+    created_at: datetime
+
+
+# ── Follow-up ──
+class FollowUpBase(BaseModel):
+    customer_id: int
+    reminder_time: str
+    status: str = "pending"
+    note: Optional[str] = None
+
+
+class FollowUp(FollowUpBase):
+    id: int
+    created_at: datetime
+
+
+# ── Product ──
+class ProductBase(BaseModel):
+    name: str
+    category: str = ""
+    specs: str = "{}"
+    price: float = 0
+    description: str = ""
+    extra_data: str = "{}"
+
+
+class Product(ProductBase):
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+
+# ── Knowledge ──
+class KnowledgeBase(BaseModel):
+    title: str
+    content: str
+    category: str = ""
+    tags: str = "[]"
+    team_id: int = 1
+    extra_data: str = "{}"
+
+
+class Knowledge(KnowledgeBase):
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+
+# ── Audit ──
+class AuditLog(BaseModel):
+    id: int
+    user_id: Optional[int]
+    action: str
+    entity_type: str
+    entity_id: Optional[int]
+    details: str
+    created_at: datetime
+EOF
+mkdir -p backend
+cat > backend/unified_queries.py << 'EOF'
+"""Unified cross-module query layer for SalesMind.
+
+Provides shared functions that combine data from both deal systems:
+  - System A: quotes + quote_items
+  - System B: performance_records
+
+All functions use the standard get_db() connection from backend.database.
+"""
+
+from backend.database import get_db
+
+
+def get_user_revenue(user_id: int, start_date: str = None, end_date: str = None) -> float:
+    """Combined revenue from quotes (via user_id FK) + performance_records."""
+    conn = get_db()
+    date_filter = ""
+    params_extra = []
+    if start_date and end_date:
+        date_filter = " AND date(quote_date) BETWEEN ? AND ?"
+        params_extra = [start_date, end_date]
+
+    quote_rev = conn.execute(
+        "SELECT COALESCE(SUM(total_amount), 0) FROM quotes WHERE user_id = ?" + date_filter,
+        [user_id] + params_extra
+    ).fetchone()[0]
+
+    date_filter2 = date_filter.replace("quote_date", "deal_date")
+    perf_rev = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0) FROM performance_records WHERE user_id = ?" + date_filter2,
+        [user_id] + params_extra
+    ).fetchone()[0]
+    conn.close()
+    return round(quote_rev + perf_rev, 2)
+
+
+def get_user_revenue_by_month(user_id: int, months: int = 12) -> list[dict]:
+    """Monthly revenue trend from both systems for the last N months."""
+    conn = get_db()
+    rows = conn.execute("""
+        SELECT strftime('%Y-%m', quote_date) as m, COALESCE(SUM(total_amount), 0) as rev
+        FROM quotes WHERE user_id = ?
+        AND quote_date >= date('now', ? || ' months')
+        GROUP BY m
+    """, [user_id, f"-{months}"]).fetchall()
+    quote_by_month = {r["m"]: r["rev"] for r in rows}
+
+    rows2 = conn.execute("""
+        SELECT strftime('%Y-%m', deal_date) as m, COALESCE(SUM(amount), 0) as rev
+        FROM performance_records WHERE user_id = ?
+        AND deal_date >= date('now', ? || ' months')
+        GROUP BY m
+    """, [user_id, f"-{months}"]).fetchall()
+    perf_by_month = {r["m"]: r["rev"] for r in rows2}
+
+    all_months = sorted(set(list(quote_by_month.keys()) + list(perf_by_month.keys())))
+    result = []
+    for m in all_months:
+        result.append({
+            "month": m,
+            "revenue": round(quote_by_month.get(m, 0) + perf_by_month.get(m, 0), 2),
+            "quote_revenue": round(quote_by_month.get(m, 0), 2),
+            "performance_revenue": round(perf_by_month.get(m, 0), 2),
+        })
+    conn.close()
+    return result
+
+
+def get_unified_deals(customer_id: int) -> list[dict]:
+    """All deals for a customer from both quotes and performance_records, merged."""
+    conn = get_db()
+    quotes = conn.execute("""
+        SELECT q.id, q.title, q.total_amount as amount, q.quote_date as deal_date,
+               q.status, q.quoter_name as salesperson,
+               'quote' as source, NULL as rental_period, NULL as unit_price, NULL as quantity
+        FROM quotes q WHERE q.customer_id = ?
+    """, [customer_id]).fetchall()
+    perf = conn.execute("""
+        SELECT pr.id, pr.title, pr.amount, pr.deal_date,
+               'completed' as status, pr.salesperson,
+               pr.source, pr.rental_period, pr.unit_price, pr.quantity
+        FROM performance_records pr WHERE pr.customer_id = ?
+    """, [customer_id]).fetchall()
+
+    unified = []
+    for r in quotes:
+        d = dict(r)
+        d["display_date"] = d["deal_date"] or ""
+        unified.append(d)
+    for r in perf:
+        d = dict(r)
+        d["display_date"] = d["deal_date"] or ""
+        unified.append(d)
+    unified.sort(key=lambda x: x["display_date"], reverse=True)
+    conn.close()
+    return unified
+
+
+def get_product_sales(product_id: int) -> dict:
+    """Sales statistics for a single product from both systems."""
+    conn = get_db()
+    # From quote_items
+    qi = conn.execute("""
+        SELECT COUNT(*) as cnt, COALESCE(SUM(qi.subtotal), 0) as total_rev,
+               COALESCE(SUM(qi.quantity), 0) as total_qty,
+               qi.price_tier, qi.rental_period
+        FROM quote_items qi
+        JOIN quotes q ON qi.quote_id = q.id
+        WHERE qi.product_id = ?
+        GROUP BY qi.price_tier, qi.rental_period
+    """, [product_id]).fetchall()
+
+    # From performance_records
+    pr = conn.execute("""
+        SELECT COUNT(*) as cnt, COALESCE(SUM(amount), 0) as total_rev,
+               COALESCE(SUM(quantity), 0) as total_qty,
+               'performance' as price_tier, rental_period
+        FROM performance_records
+        WHERE product_id = ?
+        GROUP BY rental_period
+    """, [product_id]).fetchall()
+
+    total_revenue = sum(r["total_rev"] for r in qi) + sum(r["total_rev"] for r in pr)
+    total_count = sum(r["cnt"] for r in qi) + sum(r["cnt"] for r in pr)
+    total_quantity = sum(r["total_qty"] for r in qi) + sum(r["total_qty"] for r in pr)
+
+    conn.close()
+    return {
+        "product_id": product_id,
+        "total_revenue": round(total_revenue, 2),
+        "total_deals": total_count,
+        "total_quantity": total_quantity,
+        "quote_breakdown": [dict(r) for r in qi],
+        "performance_breakdown": [dict(r) for r in pr],
+    }
+
+
+def get_product_ranking(sort_by: str = "revenue", limit: int = 20) -> list[dict]:
+    """All products ranked by sales performance across both systems."""
+    conn = get_db()
+
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _prod_sales AS "
+                 "SELECT product_id, SUM(rev) as total_rev, SUM(cnt) as total_cnt, SUM(qty) as total_qty "
+                 "FROM ("
+                 "  SELECT qi.product_id, COALESCE(SUM(qi.subtotal), 0) as rev, COUNT(*) as cnt, COALESCE(SUM(qi.quantity), 0) as qty "
+                 "  FROM quote_items qi GROUP BY qi.product_id "
+                 "  UNION ALL "
+                 "  SELECT pr.product_id, COALESCE(SUM(pr.amount), 0) as rev, COUNT(*) as cnt, COALESCE(SUM(pr.quantity), 0) as qty "
+                 "  FROM performance_records pr WHERE pr.product_id IS NOT NULL GROUP BY pr.product_id"
+                 ") GROUP BY product_id")
+
+    order = "total_rev DESC" if sort_by == "revenue" else "total_cnt DESC" if sort_by == "count" else "total_qty DESC"
+    rows = conn.execute(f"""
+        SELECT p.id, p.name, p.category, p.monthly_rental_original, p.monthly_rental_manager, p.monthly_rental_promo,
+               COALESCE(ps.total_rev, 0) as total_revenue,
+               COALESCE(ps.total_cnt, 0) as total_deals,
+               COALESCE(ps.total_qty, 0) as total_quantity
+        FROM products p
+        LEFT JOIN _prod_sales ps ON p.id = ps.product_id
+        ORDER BY {order}
+        LIMIT ?
+    """, [limit]).fetchall()
+
+    conn.execute("DROP TABLE IF EXISTS _prod_sales")
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_customer_revenue_summary(customer_id: int) -> dict:
+    """Total revenue, deal count, and last deal date for one customer."""
+    conn = get_db()
+    quote_rev = conn.execute(
+        "SELECT COALESCE(SUM(total_amount), 0), COUNT(*), MAX(quote_date) FROM quotes WHERE customer_id = ?",
+        [customer_id]
+    ).fetchone()
+    perf_rev = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0), COUNT(*), MAX(deal_date) FROM performance_records WHERE customer_id = ?",
+        [customer_id]
+    ).fetchone()
+
+    total_revenue = round((quote_rev[0] or 0) + (perf_rev[0] or 0), 2)
+    total_deals = (quote_rev[1] or 0) + (perf_rev[1] or 0)
+    last_date = max(quote_rev[2] or "", perf_rev[2] or "")
+    conn.close()
+    return {
+        "customer_id": customer_id,
+        "total_revenue": total_revenue,
+        "total_deals": total_deals,
+        "last_deal_date": last_date,
+    }
+
+
+def get_all_customer_revenue() -> dict[int, dict]:
+    """Revenue summary for all customers (for list enrichment). Returns {customer_id: summary}."""
+    conn = get_db()
+    q_rows = conn.execute("""
+        SELECT customer_id, COALESCE(SUM(total_amount), 0) as rev, COUNT(*) as cnt, MAX(quote_date) as last_dt
+        FROM quotes GROUP BY customer_id
+    """).fetchall()
+    p_rows = conn.execute("""
+        SELECT customer_id, COALESCE(SUM(amount), 0) as rev, COUNT(*) as cnt, MAX(deal_date) as last_dt
+        FROM performance_records GROUP BY customer_id
+    """).fetchall()
+
+    result = {}
+    for r in q_rows:
+        cid = r["customer_id"]
+        result[cid] = {"total_revenue": r["rev"], "total_deals": r["cnt"], "last_deal_date": r["last_dt"] or ""}
+    for r in p_rows:
+        cid = r["customer_id"]
+        if cid in result:
+            result[cid]["total_revenue"] += r["rev"]
+            result[cid]["total_deals"] += r["cnt"]
+            if (r["last_dt"] or "") > result[cid]["last_deal_date"]:
+                result[cid]["last_deal_date"] = r["last_dt"] or ""
+        else:
+            result[cid] = {"total_revenue": r["rev"], "total_deals": r["cnt"], "last_deal_date": r["last_dt"] or ""}
+    for v in result.values():
+        v["total_revenue"] = round(v["total_revenue"], 2)
+    conn.close()
+    return result
+
+
+def get_combined_monthly_stats(year_month: str = None) -> dict:
+    """Platform-wide combined stats for a given month (default: current month)."""
+    import datetime
+    if not year_month:
+        year_month = datetime.date.today().strftime("%Y-%m")
+
+    conn = get_db()
+    quote_rev = conn.execute(
+        "SELECT COALESCE(SUM(total_amount), 0) FROM quotes WHERE strftime('%Y-%m', quote_date) = ?",
+        [year_month]
+    ).fetchone()[0]
+    quote_cnt = conn.execute(
+        "SELECT COUNT(*) FROM quotes WHERE strftime('%Y-%m', quote_date) = ?",
+        [year_month]
+    ).fetchone()[0]
+    perf_rev = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0) FROM performance_records WHERE strftime('%Y-%m', deal_date) = ?",
+        [year_month]
+    ).fetchone()[0]
+    perf_cnt = conn.execute(
+        "SELECT COUNT(*) FROM performance_records WHERE strftime('%Y-%m', deal_date) = ?",
+        [year_month]
+    ).fetchone()[0]
+    conn.close()
+    return {
+        "year_month": year_month,
+        "quote_revenue": round(quote_rev, 2),
+        "quote_count": quote_cnt,
+        "performance_revenue": round(perf_rev, 2),
+        "performance_count": perf_cnt,
+        "combined_revenue": round(quote_rev + perf_rev, 2),
+        "combined_count": quote_cnt + perf_cnt,
+    }
+EOF
+mkdir -p backend
+cat > backend/requirements.txt << 'EOF'
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+pydantic>=2.0.0
+playwright>=1.50.0
+httpx>=0.28.0
+python-dotenv>=1.0.0
+paddleocr>=2.7.0
+paddlepaddle>=2.6.0
+Pillow>=9.0.0
+numpy>=1.21.0
+EOF
+mkdir -p backend/api
+cat > backend/api/__init__.py << 'EOF'
+
+EOF
+mkdir -p backend/api
+cat > backend/api/activity.py << 'EOF'
+"""活动动态 API"""
+
+from fastapi import APIRouter
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+
+@router.get("/feed")
+def activity_feed(user_id: int = 1, limit: int = 10):
+    conn = get_db()
+    events = []
+
+    # Recent customers
+    customers = conn.execute("SELECT name, company, created_at FROM customers WHERE owner_id=? ORDER BY created_at DESC LIMIT ?", [user_id, limit]).fetchall()
+    for r in customers:
+        events.append({"type": "customer", "text": f"新增客户：{r['name']}{' (' + r['company'] + ')' if r['company'] else ''}", "time": r["created_at"]})
+
+    # Recent quotes/deals
+    uname = conn.execute("SELECT name FROM users WHERE id=?", [user_id]).fetchone()["name"]
+    deals = conn.execute("SELECT title, total_amount, quote_date FROM quotes WHERE quoter_name=? ORDER BY created_at DESC LIMIT ?", [uname, limit]).fetchall()
+    for r in deals:
+        events.append({"type": "deal", "text": f"成交：{r['title']} ¥{r['total_amount']:,.0f}", "time": r["quote_date"]})
+
+    # Recent conversations
+    convs = conn.execute("""
+        SELECT c.title, c.created_at, cust.name as cname FROM conversations c
+        JOIN customers cust ON c.customer_id = cust.id WHERE cust.owner_id=?
+        ORDER BY c.created_at DESC LIMIT ?
+    """, [user_id, limit]).fetchall()
+    for r in convs:
+        events.append({"type": "chat", "text": f"对话：{r['cname']} - {r['title']}", "time": r["created_at"]})
+
+    events.sort(key=lambda x: x["time"], reverse=True)
+    conn.close()
+    return ApiResponse(data=events[:limit]).model_dump()
+EOF
+echo "[OK] Group 2/10 complete"

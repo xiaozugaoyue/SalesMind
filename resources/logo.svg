@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FF6B8A"/>
+      <stop offset="50%" stop-color="#E8587C"/>
+      <stop offset="100%" stop-color="#4F6EF7"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.15)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0)"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded square -->
+  <rect x="0" y="0" width="1024" height="1024" rx="200" ry="200" fill="url(#bg)"/>
+
+  <!-- Subtle heart watermark -->
+  <g opacity="0.08" transform="translate(512, 300)">
+    <path d="M0,-60 C-80,-160 -280,-120 -280,-20 C-280,80 0,180 0,250 C0,180 280,80 280,-20 C280,-120 80,-160 0,-60Z" fill="white"/>
+  </g>
+
+  <!-- Shine overlay -->
+  <rect x="0" y="0" width="1024" height="1024" rx="200" ry="200" fill="url(#shine)"/>
+
+  <!-- "LS" monogram -->
+  <g transform="translate(512, 500)">
+    <!-- L -->
+    <path d="M-220,-180 L-100,-180 L-100,180 L-220,180 L-220,110 L-45,110 L-45,250 L-295,250 L-295,-250 Z" fill="white"/>
+    <!-- S -->
+    <path d="M145,-220 C325,-220 340,-60 220,20 C300,60 305,210 145,215 C50,220 0,160 0,160 L70,120 C70,120 100,175 145,170 C200,165 200,105 145,100 L120,95 C30,70 30,-100 145,-130 C220,-150 280,-100 280,-100 L235,-65 C235,-65 200,-110 145,-110 C80,-110 80,-60 145,-50 L180,-40 C290,-30 290,140 145,145 C50,150 50,30 145,30 C180,30 210,50 210,50 L170,65 C170,65 145,40 110,40 C70,40 70,-20 110,-20 L145,-20 C200,-20 200,-180 145,-220 Z" fill="white"/>
+  </g>
+</svg>

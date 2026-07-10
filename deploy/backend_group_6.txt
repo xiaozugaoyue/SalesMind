@@ -1,0 +1,355 @@
+# Group 6/10 - 2 files, ~13577 bytes
+# Files: api/dashboard.py, api/enterprise.py
+cd /opt/salesmind
+mkdir -p backend/api
+cat > backend/api/dashboard.py << 'EOF'
+"""数据看板 API — 核心统计 / 转化漏斗 / 销售排行 / 客户分布 / 趋势"""
+
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+
+
+@router.get("/stats")
+def get_stats():
+    """Get core statistics including cross-module revenue data."""
+    conn = get_db()
+    total_customers = conn.execute("SELECT COUNT(*) as c FROM customers").fetchone()["c"]
+    active_conversations = conn.execute(
+        "SELECT COUNT(*) as c FROM conversations WHERE status = 'active'"
+    ).fetchone()["c"]
+    won_this_month = conn.execute(
+        """SELECT COUNT(*) as c FROM conversations
+           WHERE status = 'won' AND strftime('%Y-%m', updated_at) = strftime('%Y-%m', 'now')"""
+    ).fetchone()["c"]
+    overdue_followups = conn.execute(
+        "SELECT COUNT(*) as c FROM follow_ups WHERE reminder_time <= datetime('now') AND status = 'pending'"
+    ).fetchone()["c"]
+
+    # Combined revenue for current month (quotes + performance)
+    monthly_quote_rev = conn.execute(
+        "SELECT COALESCE(SUM(total_amount), 0) FROM quotes WHERE strftime('%Y-%m', quote_date) = strftime('%Y-%m', 'now')"
+    ).fetchone()[0]
+    monthly_perf_rev = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0) FROM performance_records WHERE strftime('%Y-%m', deal_date) = strftime('%Y-%m', 'now')"
+    ).fetchone()[0]
+    monthly_revenue = round((monthly_quote_rev or 0) + (monthly_perf_rev or 0), 2)
+
+    # All-time combined revenue
+    total_quote_rev = conn.execute("SELECT COALESCE(SUM(total_amount), 0) FROM quotes").fetchone()[0]
+    total_perf_rev = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM performance_records").fetchone()[0]
+    total_revenue = round((total_quote_rev or 0) + (total_perf_rev or 0), 2)
+
+    # Combined deal count this month
+    monthly_quote_cnt = conn.execute(
+        "SELECT COUNT(*) FROM quotes WHERE strftime('%Y-%m', quote_date) = strftime('%Y-%m', 'now')"
+    ).fetchone()[0]
+    monthly_perf_cnt = conn.execute(
+        "SELECT COUNT(*) FROM performance_records WHERE strftime('%Y-%m', deal_date) = strftime('%Y-%m', 'now')"
+    ).fetchone()[0]
+
+    conn.close()
+    return ApiResponse(data={
+        "total_customers": total_customers,
+        "active_conversations": active_conversations,
+        "won_this_month": won_this_month,
+        "overdue_followups": overdue_followups,
+        "monthly_revenue": monthly_revenue,
+        "monthly_quote_revenue": round(monthly_quote_rev or 0, 2),
+        "monthly_performance_revenue": round(monthly_perf_rev or 0, 2),
+        "total_revenue": total_revenue,
+        "deal_count_this_month": monthly_quote_cnt + monthly_perf_cnt,
+    }).model_dump()
+
+
+@router.get("/funnel")
+def get_funnel():
+    """Get conversion funnel data."""
+    conn = get_db()
+    total = conn.execute("SELECT COUNT(*) as c FROM customers").fetchone()["c"]
+    contacted = conn.execute(
+        "SELECT COUNT(DISTINCT customer_id) as c FROM conversations"
+    ).fetchone()["c"]
+    in_conversation = conn.execute(
+        "SELECT COUNT(DISTINCT customer_id) as c FROM conversations WHERE status = 'active'"
+    ).fetchone()["c"]
+    won = conn.execute(
+        "SELECT COUNT(*) as c FROM conversations WHERE status = 'won'"
+    ).fetchone()["c"]
+
+    conn.close()
+    return ApiResponse(data=[
+        {"stage": "Total Customers", "count": total},
+        {"stage": "Contacted", "count": contacted},
+        {"stage": "In Conversation", "count": in_conversation},
+        {"stage": "Won", "count": won},
+    ]).model_dump()
+
+
+@router.get("/ranking")
+def get_ranking():
+    """Get top 5 sales reps by combined revenue (quotes + performance)."""
+    conn = get_db()
+    users = conn.execute("SELECT id, name FROM users").fetchall()
+    ranked = []
+    for u in users:
+        q_rev = conn.execute(
+            "SELECT COALESCE(SUM(total_amount), 0) FROM quotes WHERE user_id = ?", [u["id"]]
+        ).fetchone()[0]
+        p_rev = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) FROM performance_records WHERE user_id = ?", [u["id"]]
+        ).fetchone()[0]
+        won = conn.execute(
+            """SELECT COUNT(*) FROM conversations cv
+               LEFT JOIN customers c ON cv.customer_id = c.id
+               WHERE c.owner_id = ? AND cv.status = 'won'""",
+            [u["id"]],
+        ).fetchone()[0]
+        ranked.append({
+            "name": u["name"],
+            "revenue": round((q_rev or 0) + (p_rev or 0), 2),
+            "won_count": won,
+        })
+    ranked.sort(key=lambda x: x["revenue"], reverse=True)
+    conn.close()
+    return ApiResponse(data=ranked[:5]).model_dump()
+
+
+@router.get("/distribution")
+def get_distribution():
+    """Get customer grade distribution."""
+    conn = get_db()
+    dist = conn.execute(
+        "SELECT grade, COUNT(*) as count FROM customers GROUP BY grade ORDER BY grade"
+    ).fetchall()
+    conn.close()
+    return ApiResponse(data=[{"grade": r["grade"], "count": r["count"]} for r in dist]).model_dump()
+
+
+@router.get("/trends")
+def get_trends():
+    """Get 30-day customer growth trend."""
+    conn = get_db()
+    trends = conn.execute(
+        """SELECT date(created_at) as day, COUNT(*) as count
+           FROM customers
+           WHERE created_at >= date('now', '-30 days')
+           GROUP BY day ORDER BY day"""
+    ).fetchall()
+    conn.close()
+    return ApiResponse(data=[{"day": r["day"], "count": r["count"]} for r in trends]).model_dump()
+
+
+@router.get("/revenue-trends")
+def revenue_trends(user_id: int = Query(None)):
+    """Get 12-month revenue trend combining quotes and performance_records."""
+    conn = get_db()
+
+    # Quotes by month
+    if user_id:
+        q_rows = conn.execute("""
+            SELECT strftime('%Y-%m', quote_date) as m, COALESCE(SUM(total_amount), 0) as rev, COUNT(*) as cnt
+            FROM quotes
+            WHERE (user_id = ? OR (user_id IS NULL AND quoter_name = (SELECT name FROM users WHERE id = ?)))
+            AND quote_date >= date('now', '-12 months')
+            GROUP BY m ORDER BY m
+        """, [user_id, user_id]).fetchall()
+    else:
+        q_rows = conn.execute("""
+            SELECT strftime('%Y-%m', quote_date) as m, COALESCE(SUM(total_amount), 0) as rev, COUNT(*) as cnt
+            FROM quotes
+            WHERE quote_date >= date('now', '-12 months')
+            GROUP BY m ORDER BY m
+        """).fetchall()
+
+    # Performance by month
+    if user_id:
+        p_rows = conn.execute("""
+            SELECT strftime('%Y-%m', deal_date) as m, COALESCE(SUM(amount), 0) as rev, COUNT(*) as cnt
+            FROM performance_records
+            WHERE user_id = ? AND deal_date >= date('now', '-12 months')
+            GROUP BY m ORDER BY m
+        """, [user_id]).fetchall()
+    else:
+        p_rows = conn.execute("""
+            SELECT strftime('%Y-%m', deal_date) as m, COALESCE(SUM(amount), 0) as rev, COUNT(*) as cnt
+            FROM performance_records
+            WHERE deal_date >= date('now', '-12 months')
+            GROUP BY m ORDER BY m
+        """).fetchall()
+
+    # Merge
+    monthly: dict[str, dict] = {}
+    for r in q_rows:
+        monthly[r["m"]] = {"month": r["m"], "quote_revenue": round(r["rev"], 2), "quote_count": r["cnt"],
+                           "perf_revenue": 0.0, "perf_count": 0}
+    for r in p_rows:
+        if r["m"] not in monthly:
+            monthly[r["m"]] = {"month": r["m"], "quote_revenue": 0.0, "quote_count": 0,
+                               "perf_revenue": 0.0, "perf_count": 0}
+        monthly[r["m"]]["perf_revenue"] = round(r["rev"], 2)
+        monthly[r["m"]]["perf_count"] = r["cnt"]
+
+    result = []
+    for m in sorted(monthly.keys()):
+        d = monthly[m]
+        d["combined_revenue"] = round(d["quote_revenue"] + d["perf_revenue"], 2)
+        d["combined_count"] = d["quote_count"] + d["perf_count"]
+        result.append(d)
+
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/enterprise.py << 'EOF'
+"""企业查询 API — Playwright 无头浏览器 + 风鸟(riskbird.com) 企业信息查询 + 查重"""
+
+import asyncio
+import json
+from fastapi import APIRouter
+from backend.database import get_db
+from backend.schemas import ApiResponse, EnterpriseSearch, EnterpriseImport
+from datetime import datetime, timedelta
+
+router = APIRouter()
+
+PROTECT_DAYS = 15
+
+
+def row_to_dict(row) -> dict:
+    return dict(row) if row else {}
+
+
+def _check_dedup(conn, company_name: str) -> dict:
+    """查重检查：返回该企业的保护状态"""
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    row = conn.execute(
+        'SELECT id, status, protect_until, owner FROM enterprise_dedup WHERE company=?',
+        (company_name,)
+    ).fetchone()
+    if row:
+        status = row['status'] or ''
+        protect_until = row['protect_until'] or ''
+        owner = row['owner'] or ''
+        if status == '已删除':
+            return {'found': True, 'blocked': False, 'reason': f'该客户被{owner}主动删除', 'owner': owner, 'status': status}
+        elif status in ('已成交', '意向成交', '成交中'):
+            return {'found': True, 'blocked': True, 'reason': f'已被{owner}标记为"{status}"（永久保护）', 'owner': owner, 'status': status}
+        elif protect_until and protect_until > now:
+            return {'found': True, 'blocked': True, 'reason': f'保护期至{protect_until}（归属{owner}）', 'owner': owner, 'status': status}
+        else:
+            return {'found': True, 'blocked': False, 'reason': f'上一个跟进人：{owner}', 'owner': owner, 'status': status}
+    return {'found': False, 'blocked': False, 'reason': '新企业，无人查过'}
+
+
+@router.post("/search")
+def search_enterprise(body: EnterpriseSearch):
+    """搜索企业信息（风鸟）并返回查重结果。
+
+    流程：查重检查 → 风鸟搜索 → 返回结果给前端供用户审核
+    导入需要用户手动确认后调用 POST /import
+    """
+    company_name = body.company_name.strip()
+    if not company_name:
+        return {"code": 4000, "message": "Company name is required", "data": None}
+
+    conn = get_db()
+    dedup_result = _check_dedup(conn, company_name)
+
+    # Get existing records for this company (for reference)
+    existing_records = conn.execute(
+        'SELECT * FROM enterprise_records WHERE company=? ORDER BY id DESC LIMIT 3',
+        (company_name,)
+    ).fetchall()
+    history = [row_to_dict(r) for r in existing_records]
+    conn.close()
+
+    # Try Riskbird search
+    phone = None
+    address = None
+    status = None
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"https://www.riskbird.com/search?q={company_name}", wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+
+            try:
+                result_element = page.query_selector(".search-result, .company-card, .result-item")
+                if result_element:
+                    result_text = result_element.inner_text()
+                    lines = result_text.split("\n")
+                    for line in lines:
+                        if "电话" in line or "tel" in line.lower():
+                            phone = line.split("：")[-1].split(":")[-1].strip()
+                        if "地址" in line or "address" in line.lower():
+                            address = line.split("：")[-1].split(":")[-1].strip()
+            except Exception:
+                pass
+
+            browser.close()
+            status = "success"
+    except Exception as e:
+        status = f"Playwright not available: {e}"
+
+    return ApiResponse(data={
+        "name": company_name,
+        "phone": phone or '',
+        "address": address or '',
+        "status": status or '',
+        "dedup": dedup_result,
+        "history": history,
+    }).model_dump()
+
+
+@router.post("/import")
+def import_enterprise(body: EnterpriseImport):
+    """手动导入企业查询结果为客户。
+
+    用户审核编辑后手动调用此接口，不会自动导入。
+    同时写入 enterprise_records 表留存查重记录。
+    """
+    conn = get_db()
+    owner_name = body.owner_name or ""
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    protect = (datetime.now() + timedelta(days=PROTECT_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+
+    # 1) Import into customers table
+    cursor = conn.execute(
+        "INSERT INTO customers (name, phone, company, extra_data) VALUES (?, ?, ?, ?)",
+        [body.name, body.phone or '', body.name,
+         json.dumps({"address": body.address or "", "source": "enterprise_query", "douyin_id": body.douyin_id or ""},
+                    ensure_ascii=False)],
+    )
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [cursor.lastrowid]).fetchone()
+
+    # 2) Also save to enterprise_records for dedup
+    conn.execute(
+        'INSERT INTO enterprise_records (company, phone, douyin_id, biz_judgment, follower, '
+        'query_date, owner, created_at, protect_until) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (body.name, body.phone or '', body.douyin_id or '', body.biz_judgment or '',
+         owner_name or '', now, owner_name or '', now, protect))
+
+    # 3) Upsert dedup record
+    ex_dedup = conn.execute(
+        'SELECT id FROM enterprise_dedup WHERE company=?', (body.name,)
+    ).fetchone()
+    if ex_dedup:
+        conn.execute('UPDATE enterprise_dedup SET phone=?, owner=? WHERE company=?',
+                     (body.phone or '', owner_name or '', body.name))
+    else:
+        conn.execute(
+            'INSERT INTO enterprise_dedup (company, phone, status, owner, created_at, protect_until) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            (body.name, body.phone or '', '', owner_name or '', now, protect))
+
+    conn.commit()
+    conn.close()
+    return ApiResponse(data=row_to_dict(customer)).model_dump()
+EOF
+echo "[OK] Group 6/10 complete"
