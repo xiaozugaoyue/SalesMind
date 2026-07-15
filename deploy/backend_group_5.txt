@@ -1,0 +1,514 @@
+# Group 5/10 - 2 files, ~20928 bytes
+# Files: api/customers.py, api/daily_knowledge.py
+cd /opt/salesmind
+mkdir -p backend/api
+cat > backend/api/customers.py << 'EOF'
+"""客户管理 API — 客户 CRUD / AI 画像生成 / 自动分级 / 标签管理 / 私海公海流转"""
+
+import json
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import (
+    ApiResponse, PaginatedData,
+    CustomerCreate, CustomerUpdate,
+    GradeRequest, ProfileRequest, TagsRequest, PoolRequest,
+)
+
+router = APIRouter()
+
+
+def row_to_dict(row) -> dict:
+    if row is None:
+        return {}
+    return dict(row)
+
+
+@router.get("/")
+def list_customers(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    search: str = Query("", max_length=200),
+    grade: str = Query(""),
+    pool: str = Query(""),
+    tag: str = Query(""),
+    sort: str = Query("updated_at"),
+):
+    """List customers with pagination, search, and filters."""
+    conn = get_db()
+    where_clauses = []
+    params = []
+
+    if search:
+        where_clauses.append("c.id IN (SELECT rowid FROM customers_fts WHERE customers_fts MATCH ?)")
+        params.append(search)
+    if grade:
+        where_clauses.append("c.grade = ?")
+        params.append(grade)
+    if pool:
+        where_clauses.append("c.pool = ?")
+        params.append(pool)
+    if tag:
+        where_clauses.append("c.tags LIKE ?")
+        params.append(f"%{tag}%")
+
+    where_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
+    sort_col = sort if sort in ("created_at", "updated_at", "grade", "name") else "updated_at"
+
+    # Total count
+    count_row = conn.execute(
+        f"SELECT COUNT(*) as total FROM customers c WHERE {where_sql}", params
+    ).fetchone()
+    total = count_row["total"]
+
+    # Paginated items with revenue enrichment
+    items = conn.execute(
+        f"SELECT c.*, "
+        f"COALESCE((SELECT SUM(total_amount) FROM quotes WHERE customer_id=c.id), 0) + "
+        f"COALESCE((SELECT SUM(amount) FROM performance_records WHERE customer_id=c.id), 0) as total_revenue, "
+        f"(SELECT COUNT(*) FROM quotes WHERE customer_id=c.id) + "
+        f"(SELECT COUNT(*) FROM performance_records WHERE customer_id=c.id) as deal_count, "
+        f"MAX((SELECT MAX(quote_date) FROM quotes WHERE customer_id=c.id), "
+        f"    (SELECT MAX(deal_date) FROM performance_records WHERE customer_id=c.id)) as last_deal_date "
+        f"FROM customers c WHERE {where_sql} ORDER BY {sort_col} DESC LIMIT ? OFFSET ?",
+        params + [page_size, (page - 1) * page_size],
+    ).fetchall()
+
+    conn.close()
+    enriched = []
+    for r in items:
+        d = row_to_dict(r)
+        d["total_revenue"] = round(d.get("total_revenue", 0), 2)
+        enriched.append(d)
+    return ApiResponse(
+        data=PaginatedData(
+            items=enriched,
+            total=total,
+            page=page,
+            page_size=page_size,
+        ).model_dump()
+    ).model_dump()
+
+
+@router.post("/")
+def create_customer(body: CustomerCreate):
+    """Create a new customer with extended profile fields."""
+    conn = get_db()
+    extra = {
+        "gender": body.gender,
+        "is_decision_maker": body.is_decision_maker,
+        "source": body.source,
+        "requirement": body.requirement,
+        "douyin_id": body.douyin_id,
+        "xiaohongshu_id": body.xiaohongshu_id,
+        "wechat_id": body.wechat_id,
+        "city": body.city,
+        "company_size": body.company_size,
+        "proficiency": body.proficiency,
+        "communication_style": body.communication_style,
+    }
+    cursor = conn.execute(
+        """INSERT INTO customers (name, phone, company, position, tags, pool, owner_id, extra_data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        [body.name, body.phone, body.company, body.position, body.tags, body.pool, body.owner_id or 1, json.dumps(extra, ensure_ascii=False)],
+    )
+    customer_id = cursor.lastrowid
+    conn.commit()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(customer)).model_dump()
+
+
+@router.post("/find-or-create")
+def find_or_create_customer(body: CustomerCreate):
+    """Find existing customer by name+phone, or create new one. Returns (customer, created)."""
+    conn = get_db()
+    # Search by phone first (most unique), then by name+company
+    existing = None
+    if body.phone:
+        existing = conn.execute("SELECT * FROM customers WHERE phone = ?", [body.phone]).fetchone()
+    if not existing:
+        existing = conn.execute(
+            "SELECT * FROM customers WHERE name = ? AND company = ?",
+            [body.name, body.company or ""],
+        ).fetchone()
+    if existing:
+        conn.close()
+        return ApiResponse(data={"customer": row_to_dict(existing), "created": False}).model_dump()
+
+    # Create new customer with full extended fields
+    extra = {
+        "gender": body.gender, "is_decision_maker": body.is_decision_maker,
+        "source": body.source, "requirement": body.requirement,
+        "douyin_id": body.douyin_id, "xiaohongshu_id": body.xiaohongshu_id,
+        "wechat_id": body.wechat_id, "city": body.city,
+        "company_size": body.company_size, "proficiency": body.proficiency,
+        "communication_style": body.communication_style,
+    }
+    cursor = conn.execute(
+        "INSERT INTO customers (name, phone, company, position, tags, pool, owner_id, extra_data) VALUES (?,?,?,?,?,?,?,?)",
+        [body.name, body.phone, body.company, body.position, body.tags, body.pool, body.owner_id, json.dumps(extra, ensure_ascii=False)],
+    )
+    conn.commit()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [cursor.lastrowid]).fetchone()
+    conn.close()
+    return ApiResponse(data={"customer": row_to_dict(customer), "created": True}).model_dump()
+
+
+# ═══ Static routes (must be before /{customer_id}) ═══
+
+@router.get("/pool-stats")
+def pool_stats():
+    """Get private vs public pool counts."""
+    conn = get_db()
+    private_count = conn.execute("SELECT COUNT(*) as c FROM customers WHERE pool='private'").fetchone()["c"]
+    public_count = conn.execute("SELECT COUNT(*) as c FROM customers WHERE pool='public'").fetchone()["c"]
+    stale = conn.execute(
+        "SELECT COUNT(*) as c FROM customers WHERE pool='private' AND updated_at <= datetime('now','-30 days')"
+    ).fetchone()["c"]
+    conn.close()
+    return ApiResponse(data={"private": private_count, "public": public_count, "stale": stale}).model_dump()
+
+
+@router.post("/auto-flow")
+def auto_flow(days: int = 30):
+    """Auto-move stale private customers to public pool."""
+    conn = get_db()
+    result = conn.execute(
+        "UPDATE customers SET pool='public', updated_at=CURRENT_TIMESTAMP WHERE pool='private' AND updated_at <= datetime('now', ?)",
+        [f'-{days} days'],
+    )
+    conn.commit()
+    count = result.rowcount
+    conn.close()
+    return ApiResponse(data={"moved": count}, message=f"{count} customers moved to public pool").model_dump()
+
+
+@router.post("/batch-pool")
+def batch_pool(customer_ids: list[int], pool: str = "public"):
+    """Batch move customers between pools."""
+    conn = get_db()
+    for cid in customer_ids:
+        conn.execute("UPDATE customers SET pool=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", [pool, cid])
+    conn.commit()
+    conn.close()
+    return ApiResponse(message=f"{len(customer_ids)} customers moved to {pool}").model_dump()
+
+
+@router.get("/{customer_id}/deals")
+def get_customer_deals(customer_id: int):
+    """Get all deals for a customer from both quotes and performance_records."""
+    conn = get_db()
+    # Quotes — use subquery to get representative item info (first item),
+    # avoiding row duplication from LEFT JOIN with quote_items
+    quotes = conn.execute("""
+        SELECT q.id, q.title, q.total_amount as amount, q.quote_date as deal_date,
+               q.status, q.quoter_name as salesperson, 'quote' as source,
+               (SELECT qi.rental_period FROM quote_items qi WHERE qi.quote_id = q.id LIMIT 1) as rental_period,
+               (SELECT qi.monthly_rental_price FROM quote_items qi WHERE qi.quote_id = q.id LIMIT 1) as unit_price,
+               (SELECT SUM(qi.quantity) FROM quote_items qi WHERE qi.quote_id = q.id) as quantity
+        FROM quotes q
+        WHERE q.customer_id = ?
+    """, [customer_id]).fetchall()
+
+    # Performance records
+    perf = conn.execute("""
+        SELECT id, title, amount, deal_date,
+               'completed' as status, salesperson,
+               source, rental_period, unit_price, quantity
+        FROM performance_records WHERE customer_id = ?
+    """, [customer_id]).fetchall()
+
+    unified = [dict(r) for r in quotes] + [dict(r) for r in perf]
+    unified.sort(key=lambda x: x.get("deal_date") or "", reverse=True)
+    conn.close()
+    return ApiResponse(data=unified).model_dump()
+
+
+@router.post("/{customer_id}/deals")
+def add_customer_deal(customer_id: int, amount: float = 0, rental_period: int = 6, title: str = "", close_date: str = ""):
+    """Add a won deal for a customer."""
+    conn = get_db()
+    cust = conn.execute("SELECT name, owner_id FROM customers WHERE id=?", [customer_id]).fetchone()
+    if not cust: conn.close(); return {"code": 4004, "message": "Customer not found", "data": None}
+    # Get salesperson name from owner
+    owner_name = ""
+    if cust["owner_id"]:
+        owner = conn.execute("SELECT name FROM users WHERE id=?", [cust["owner_id"]]).fetchone()
+        owner_name = owner["name"] if owner else ""
+    deal_date = close_date or __import__('datetime').date.today().isoformat()
+    c = conn.execute("INSERT INTO quotes (title,customer_id,company_name,quoter_name,contact_info,total_amount,quote_date) VALUES (?,?,?,?,?,?,?)",
+                     [title or f"{cust['name']} 成交订单", customer_id, "", owner_name, "", amount, deal_date])
+    qid = c.lastrowid
+    conn.execute("INSERT INTO quote_items (quote_id,product_id,product_name,specs,monthly_rental_price,price_tier,rental_period,quantity,subtotal) VALUES (?,?,?,?,?,?,?,?,?)",
+                 [qid, 1, title or "成交", "{}", amount / max(rental_period, 1), "original", rental_period, 1, amount])
+    conn.commit()
+    deal = conn.execute("SELECT * FROM quotes WHERE id=?", [qid]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(deal)).model_dump()
+
+
+@router.put("/deals/{deal_id}")
+def update_deal(deal_id: int, amount: float = 0, rental_period: int = 6, close_date: str = "", quoter_name: str = ""):
+    """Update a deal (admin/manager can edit any deal)."""
+    conn = get_db()
+    upd = {}
+    if amount > 0: upd["total_amount"] = amount
+    if rental_period: upd["rental_period"] = rental_period
+    if close_date: upd["quote_date"] = close_date
+    if quoter_name: upd["quoter_name"] = quoter_name
+    if upd:
+        sets = ", ".join(f"{k}=?" for k in upd)
+        vals = list(upd.values()) + [deal_id]
+        conn.execute(f"UPDATE quotes SET {sets} WHERE id=?", vals)
+        if rental_period:
+            conn.execute("UPDATE quote_items SET rental_period=?, monthly_rental_price=?, subtotal=? WHERE quote_id=?",
+                         [rental_period, amount/max(rental_period,1), amount, deal_id])
+        conn.commit()
+    deal = conn.execute("SELECT * FROM quotes WHERE id=?", [deal_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(deal)).model_dump()
+
+
+# ═══ Parameterized routes ═══
+
+@router.get("/{customer_id}")
+def get_customer(customer_id: int):
+    """Get customer details with recent conversation summary."""
+    conn = get_db()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    if not customer:
+        conn.close()
+        return {"code": 4004, "message": "Customer not found", "data": None}
+
+    # Recent conversations
+    conversations = conn.execute(
+        "SELECT id, title, status, updated_at FROM conversations WHERE customer_id = ? ORDER BY updated_at DESC LIMIT 5",
+        [customer_id],
+    ).fetchall()
+
+    # Revenue summary from both systems
+    quote_rev = conn.execute(
+        "SELECT COALESCE(SUM(total_amount), 0), COUNT(*), MAX(quote_date) FROM quotes WHERE customer_id = ?",
+        [customer_id]
+    ).fetchone()
+    perf_rev = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0), COUNT(*), MAX(deal_date) FROM performance_records WHERE customer_id = ?",
+        [customer_id]
+    ).fetchone()
+
+    result = row_to_dict(customer)
+    result["recent_conversations"] = [row_to_dict(c) for c in conversations]
+    result["total_revenue"] = round((quote_rev[0] or 0) + (perf_rev[0] or 0), 2)
+    result["deal_count"] = (quote_rev[1] or 0) + (perf_rev[1] or 0)
+    result["last_deal_date"] = max(quote_rev[2] or "", perf_rev[2] or "")
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+
+
+@router.put("/{customer_id}")
+def update_customer(customer_id: int, body: CustomerUpdate):
+    """Update customer fields. Extended profile fields go into extra_data JSON."""
+    conn = get_db()
+    data = body.model_dump(exclude_none=True)
+    # Separate core fields from extra_data fields
+    core_fields = {"name", "phone", "company", "position", "grade", "profile", "tags", "pool", "extra_data"}
+    extra_fields = {"gender", "is_decision_maker", "source", "requirement", "douyin_id", "xiaohongshu_id", "wechat_id", "city", "company_size", "proficiency", "communication_style"}
+
+    core_updates = {k: v for k, v in data.items() if k in core_fields}
+    extra_updates = {k: v for k, v in data.items() if k in extra_fields}
+
+    # Merge extra_updates into existing extra_data
+    if extra_updates:
+        existing = conn.execute("SELECT extra_data FROM customers WHERE id=?", [customer_id]).fetchone()
+        current_extra = json.loads(existing["extra_data"] or "{}")
+        current_extra.update(extra_updates)
+        core_updates["extra_data"] = json.dumps(current_extra, ensure_ascii=False)
+
+    if core_updates:
+        set_clause = ", ".join(f"{k} = ?" for k in core_updates)
+        values = list(core_updates.values()) + [customer_id]
+        conn.execute(f"UPDATE customers SET {set_clause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", values)
+
+    conn.commit()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(customer)).model_dump()
+
+
+@router.delete("/{customer_id}")
+def delete_customer(customer_id: int):
+    """Delete a customer (cascades to conversations and messages)."""
+    conn = get_db()
+    conn.execute("DELETE FROM customers WHERE id = ?", [customer_id])
+    conn.commit()
+    conn.close()
+    return ApiResponse(message="Customer deleted").model_dump()
+
+
+@router.post("/{customer_id}/grade")
+def grade_customer(customer_id: int, body: GradeRequest = None):
+    """Grade a customer using AI analysis."""
+    conn = get_db()
+    # Get conversation history for AI analysis
+    messages = conn.execute(
+        """SELECT m.role, m.content FROM messages m
+           JOIN conversations c ON m.conversation_id = c.id
+           WHERE c.customer_id = ? ORDER BY m.created_at""",
+        [customer_id],
+    ).fetchall()
+    history = [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    import asyncio
+    from backend.ai_provider import ai_provider
+
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    profile = customer["profile"] or ""
+    history_text = "\n".join(f"{h['role']}: {h['content']}" for h in history)
+    grade, reason = asyncio.new_event_loop().run_until_complete(
+        ai_provider.auto_grade(profile, history_text or "No conversation yet")
+    )
+
+    conn.execute("UPDATE customers SET grade = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [grade, customer_id])
+    conn.commit()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    conn.close()
+    return ApiResponse(data={"grade": grade, "reason": reason, "customer": row_to_dict(customer)}).model_dump()
+
+
+@router.post("/{customer_id}/profile")
+def generate_profile(customer_id: int):
+    """Generate AI customer profile."""
+    conn = get_db()
+    messages = conn.execute(
+        """SELECT m.role, m.content FROM messages m
+           JOIN conversations c ON m.conversation_id = c.id
+           WHERE c.customer_id = ? ORDER BY m.created_at""",
+        [customer_id],
+    ).fetchall()
+    history = [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    import asyncio
+    from backend.ai_provider import ai_provider
+
+    profile = asyncio.new_event_loop().run_until_complete(
+        ai_provider.generate_profile(history)
+    )
+    profile_json = json.dumps(profile, ensure_ascii=False)
+
+    conn.execute("UPDATE customers SET profile = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [profile_json, customer_id])
+    conn.commit()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(customer)).model_dump()
+
+
+@router.put("/{customer_id}/tags")
+def update_tags(customer_id: int, body: TagsRequest):
+    """Update customer tags."""
+    conn = get_db()
+    conn.execute("UPDATE customers SET tags = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [body.tags, customer_id])
+    conn.commit()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(customer)).model_dump()
+
+
+@router.put("/{customer_id}/pool")
+def update_pool(customer_id: int, body: PoolRequest):
+    """Move customer between private and public pool."""
+    conn = get_db()
+    conn.execute("UPDATE customers SET pool = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [body.pool, customer_id])
+    conn.commit()
+    customer = conn.execute("SELECT * FROM customers WHERE id = ?", [customer_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(customer)).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/daily_knowledge.py << 'EOF'
+"""每日知识 + 激励语录 API — AI 驱动"""
+
+import random
+from fastapi import APIRouter
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+
+# 激励销售正能量语录池
+MOTIVATIONAL_QUOTES = [
+    "每一次拒绝都是离成交更近一步 💪",
+    "销售不是卖产品，是帮客户解决问题 🎯",
+    "今天的努力，是明天业绩的基石 ⭐",
+    "冠军不是在赛场上诞生的，而是在训练场上 🔥",
+    "客户买的不是产品，是对你的信任 🤝",
+    "最困难的时刻，往往是最接近成功的时候 💎",
+    "比别人多打一个电话，就多一个机会 📞",
+    "销售的本质是价值的传递，不是价格的竞争 🏆",
+    "成功没有捷径，但每一步都算数 ✨",
+    "用专业赢得尊重，用真诚赢得信任 🌟",
+    "不要等待机会，而是创造机会 🚀",
+    "每一个大单的背后，都是无数小单的积累 📈",
+    "客户说'不'的时候，才是销售真正的开始 💡",
+    "你的态度决定你的高度，你的努力决定你的收入 💰",
+    "最好的销售技巧就是真心为客户着想 ❤️",
+    "只有不断学习，才能在竞争中立于不败之地 📚",
+    "每一个销冠都曾是菜鸟，区别在于坚持 🦅",
+    "业绩不会说谎，付出终有回报 📊",
+    "把每一次通话都当作最后一次机会来珍惜 🎤",
+    "伟大的销售不是天生的，是千锤百炼出来的 ⚡",
+]
+
+TOPICS = [
+    "笔记本电脑硬件知识", "相机与摄影设备知识", "直播设备选购指南",
+    "企业IT租赁市场动态", "销售谈判技巧", "异议处理话术",
+    "客户心理学", "B2B销售策略", "科技行业趋势",
+    "高效沟通技巧", "时间管理", "团队协作",
+]
+
+
+@router.get("/quotes")
+def get_quotes(count: int = 5):
+    """获取随机激励语录"""
+    selected = random.sample(MOTIVATIONAL_QUOTES, min(count, len(MOTIVATIONAL_QUOTES)))
+    return ApiResponse(data=selected).model_dump()
+
+
+@router.get("/knowledge")
+def daily_knowledge(user_id: int = 1):
+    """获取今日知识推送 — 从知识库随机取5条，不足则生成通用知识"""
+    conn = get_db()
+    items = conn.execute(
+        "SELECT id, title, content, category FROM knowledge ORDER BY RANDOM() LIMIT 5"
+    ).fetchall()
+
+    result = []
+    for row in items:
+        result.append({
+            "id": row["id"],
+            "title": row["title"],
+            "content": row["content"][:200],
+            "category": row["category"],
+            "source": "知识库",
+        })
+
+    # 如果知识库不足5条，补充通用知识
+    while len(result) < 5:
+        topic = random.choice(TOPICS)
+        tips = {
+            "笔记本电脑硬件知识": "2025年企业笔记本采购趋势：Intel Ultra 7 vs Apple M4 Pro，性能对比显示M4 Pro在多线程任务中领先约15%，但Intel在兼容性和外接扩展方面仍有优势。建议根据客户具体工作场景推荐。",
+            "相机与摄影设备知识": "Sony ZV-E10 II 是当前直播带货首选相机：APS-C画幅、AI实时追踪对焦、产品展示模式一键切换。搭配Elgato Key Light补光灯可达到专业级直播画质。",
+            "直播设备选购指南": "一套完整的直播设备方案应包含：相机(Sony ZV-E10 II) + 补光灯(Elgato Key Light) + 麦克风 + 采集卡。总预算约8000-12000元，月租赁方案约599元起。",
+            "企业IT租赁市场动态": "2025年中国企业IT设备租赁市场规模预计突破500亿元，年增长率约18%。越来越多的中小企业选择租赁而非购买，以降低现金流压力和获得灵活的IT支持。",
+            "销售谈判技巧": "BATNA法则：在谈判前确定你的最佳替代方案。当你有了强有力的备选方案，你在谈判中就有了底气和主动权。永远不要在谈判桌上暴露你的底线。",
+            "异议处理话术": "客户说'太贵了'的标准回应：'我理解您的顾虑。让我们来算一笔账——如果用我们推荐的方案，您每个月可以节省XX小时的人力成本，相当于YY元。这笔投资6个月就能回本。'",
+            "客户心理学": "锚定效应：客户对价格的判断往往受第一个听到的数字影响。在报价时先报较高方案，再推出性价比方案，客户的接受度会显著提高。",
+            "B2B销售策略": "B2B销售中，决策链平均涉及5.4个人。不要只接触一个人，要建立多点联系。找到内部支持者(Champion)是推动成交的关键。",
+            "高效沟通技巧": "SPIN销售法：Situation(现状) → Problem(问题) → Implication(影响) → Need(需求)。通过四步提问引导客户自己意识到需求，比直接推销有效5倍。",
+            "时间管理": "帕累托法则在销售中的应用：80%的业绩来自20%的客户。每天优先处理A级客户，把精力集中在最可能成交的客户身上。",
+        }
+        result.append({"id": 0, "title": topic, "content": tips.get(topic, "暂无内容"), "category": "通用知识", "source": "AI推荐"})
+
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+EOF
+echo "[OK] Group 5/10 complete"

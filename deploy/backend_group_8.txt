@@ -1,0 +1,625 @@
+# Group 8/10 - 5 files, ~26053 bytes
+# Files: api/followups.py, api/knowledge.py, api/media_api.py, api/mydashboard.py, api/performance_api.py
+cd /opt/salesmind
+mkdir -p backend/api
+cat > backend/api/followups.py << 'EOF'
+"""跟进提醒 API — 提醒创建 / 到期检查 / 完成 / 延迟"""
+
+from datetime import datetime
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData, FollowUpCreate, FollowUpUpdate, SnoozeRequest
+
+router = APIRouter()
+
+
+def row_to_dict(row) -> dict:
+    return dict(row) if row else {}
+
+
+@router.get("/")
+def list_followups(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    status: str = Query(""),
+):
+    """List follow-ups with filters."""
+    conn = get_db()
+    where = ["1=1"]
+    params = []
+    if status:
+        where.append("status = ?")
+        params.append(status)
+
+    where_sql = " AND ".join(where)
+    total = conn.execute(
+        f"SELECT COUNT(*) as total FROM follow_ups WHERE {where_sql}", params
+    ).fetchone()["total"]
+
+    items = conn.execute(
+        f"""SELECT f.*, c.name as customer_name, c.company as customer_company
+            FROM follow_ups f LEFT JOIN customers c ON f.customer_id = c.id
+            WHERE {where_sql} ORDER BY f.reminder_time ASC LIMIT ? OFFSET ?""",
+        params + [page_size, (page - 1) * page_size],
+    ).fetchall()
+    conn.close()
+
+    return ApiResponse(
+        data=PaginatedData(
+            items=[row_to_dict(r) for r in items],
+            total=total,
+            page=page,
+            page_size=page_size,
+        ).model_dump()
+    ).model_dump()
+
+
+@router.post("/")
+def create_followup(body: FollowUpCreate):
+    """Create a follow-up reminder."""
+    conn = get_db()
+    cursor = conn.execute(
+        "INSERT INTO follow_ups (customer_id, reminder_time, note) VALUES (?, ?, ?)",
+        [body.customer_id, body.reminder_time, body.note],
+    )
+    conn.commit()
+    item = conn.execute("SELECT * FROM follow_ups WHERE id = ?", [cursor.lastrowid]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.put("/{followup_id}")
+def update_followup(followup_id: int, body: FollowUpUpdate):
+    """Update a follow-up."""
+    conn = get_db()
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if not updates:
+        conn.close()
+        return {"code": 4000, "message": "No fields to update", "data": None}
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [followup_id]
+    conn.execute(f"UPDATE follow_ups SET {set_clause} WHERE id = ?", values)
+    conn.commit()
+    item = conn.execute("SELECT * FROM follow_ups WHERE id = ?", [followup_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.delete("/{followup_id}")
+def delete_followup(followup_id: int):
+    """Delete a follow-up."""
+    conn = get_db()
+    conn.execute("DELETE FROM follow_ups WHERE id = ?", [followup_id])
+    conn.commit()
+    conn.close()
+    return ApiResponse(message="Follow-up deleted").model_dump()
+
+
+@router.get("/due")
+def get_due_followups():
+    """Get all due follow-ups (current time >= reminder_time and status = pending)."""
+    conn = get_db()
+    items = conn.execute(
+        """SELECT f.*, c.name as customer_name, c.company as customer_company
+           FROM follow_ups f LEFT JOIN customers c ON f.customer_id = c.id
+           WHERE f.reminder_time <= datetime('now') AND f.status = 'pending'
+           ORDER BY f.reminder_time ASC"""
+    ).fetchall()
+    conn.close()
+    return ApiResponse(data=[row_to_dict(r) for r in items]).model_dump()
+
+
+@router.post("/{followup_id}/complete")
+def complete_followup(followup_id: int):
+    """Mark a follow-up as completed."""
+    conn = get_db()
+    conn.execute("UPDATE follow_ups SET status = 'completed' WHERE id = ?", [followup_id])
+    conn.commit()
+    item = conn.execute("SELECT * FROM follow_ups WHERE id = ?", [followup_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.post("/{followup_id}/snooze")
+def snooze_followup(followup_id: int, body: SnoozeRequest = None):
+    """Snooze a follow-up by specified minutes."""
+    minutes = body.minutes if body else 30
+    conn = get_db()
+    conn.execute(
+        "UPDATE follow_ups SET reminder_time = datetime(reminder_time, ?), status = 'pending' WHERE id = ?",
+        [f'+{minutes} minutes', followup_id],
+    )
+    conn.commit()
+    item = conn.execute("SELECT * FROM follow_ups WHERE id = ?", [followup_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/knowledge.py << 'EOF'
+"""知识库 API — 销售话术 / 产品资料 / FAQ 管理 / FTS5 全文检索"""
+
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData, KnowledgeCreate, KnowledgeUpdate, KnowledgeSearch
+
+router = APIRouter()
+
+
+def row_to_dict(row) -> dict:
+    return dict(row) if row else {}
+
+
+@router.get("/")
+def list_knowledge(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    search: str = Query(""),
+    category: str = Query(""),
+):
+    """List knowledge items with search and filters."""
+    conn = get_db()
+    where = ["1=1"]
+    params = []
+
+    if search:
+        where.append("k.id IN (SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ?)")
+        params.append(search)
+    if category:
+        where.append("k.category = ?")
+        params.append(category)
+
+    where_sql = " AND ".join(where)
+    total = conn.execute(
+        f"SELECT COUNT(*) as total FROM knowledge k WHERE {where_sql}", params
+    ).fetchone()["total"]
+
+    items = conn.execute(
+        f"SELECT * FROM knowledge k WHERE {where_sql} ORDER BY k.updated_at DESC LIMIT ? OFFSET ?",
+        params + [page_size, (page - 1) * page_size],
+    ).fetchall()
+    conn.close()
+
+    return ApiResponse(
+        data=PaginatedData(
+            items=[row_to_dict(r) for r in items],
+            total=total,
+            page=page,
+            page_size=page_size,
+        ).model_dump()
+    ).model_dump()
+
+
+@router.post("/")
+def create_knowledge(body: KnowledgeCreate):
+    """Create a knowledge entry."""
+    conn = get_db()
+    cursor = conn.execute(
+        "INSERT INTO knowledge (title, content, category, tags, team_id) VALUES (?, ?, ?, ?, ?)",
+        [body.title, body.content, body.category, body.tags, body.team_id],
+    )
+    conn.commit()
+    item = conn.execute("SELECT * FROM knowledge WHERE id = ?", [cursor.lastrowid]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.get("/{knowledge_id}")
+def get_knowledge(knowledge_id: int):
+    """Get a knowledge entry."""
+    conn = get_db()
+    item = conn.execute("SELECT * FROM knowledge WHERE id = ?", [knowledge_id]).fetchone()
+    conn.close()
+    if not item:
+        return {"code": 4004, "message": "Knowledge not found", "data": None}
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.put("/{knowledge_id}")
+def update_knowledge(knowledge_id: int, body: KnowledgeUpdate):
+    """Update a knowledge entry."""
+    conn = get_db()
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if not updates:
+        conn.close()
+        return {"code": 4000, "message": "No fields to update", "data": None}
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [knowledge_id]
+    conn.execute(f"UPDATE knowledge SET {set_clause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", values)
+    conn.commit()
+    item = conn.execute("SELECT * FROM knowledge WHERE id = ?", [knowledge_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.delete("/{knowledge_id}")
+def delete_knowledge(knowledge_id: int):
+    """Delete a knowledge entry."""
+    conn = get_db()
+    conn.execute("DELETE FROM knowledge WHERE id = ?", [knowledge_id])
+    conn.commit()
+    conn.close()
+    return ApiResponse(message="Knowledge deleted").model_dump()
+
+
+@router.post("/search")
+def search_knowledge(body: KnowledgeSearch):
+    """Search knowledge base (RAG retrieval)."""
+    conn = get_db()
+    items = conn.execute(
+        """SELECT id, title, content, category, tags
+           FROM knowledge
+           WHERE id IN (SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ?)
+           LIMIT ?""",
+        [body.query, body.top_k],
+    ).fetchall()
+    conn.close()
+    return ApiResponse(data=[row_to_dict(r) for r in items]).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/media_api.py << 'EOF'
+"""素材库 API — 上传 / 下载 / 预览 / 搜索"""
+
+import os, uuid, json
+from datetime import date
+from fastapi import APIRouter, UploadFile, File, Query
+from fastapi.responses import FileResponse, StreamingResponse
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData
+
+router = APIRouter()
+MEDIA_DIR = os.path.join(os.path.dirname(__file__), '..', '..', 'media')
+os.makedirs(MEDIA_DIR, exist_ok=True)
+
+CATEGORIES = {"recording": "直播录屏", "image": "图片素材", "video": "视频素材"}
+
+@router.get("/")
+def list_assets(category: str = Query(""), search: str = Query(""), page: int = Query(1,ge=1), page_size: int = Query(30,ge=1,le=100)):
+    conn = get_db()
+    where = "1=1"; params = []
+    if category: where += " AND category=?"; params.append(category)
+    if search: where += " AND (original_name LIKE ? OR tags LIKE ?)"; params.extend([f"%{search}%", f"%{search}%"])
+    total = conn.execute(f"SELECT COUNT(*) FROM media_assets WHERE {where}", params).fetchone()[0]
+    items = conn.execute(f"SELECT * FROM media_assets WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?", params + [page_size, (page-1)*page_size]).fetchall()
+    conn.close()
+    return ApiResponse(data=PaginatedData(items=[dict(r) for r in items], total=total, page=page, page_size=page_size).model_dump()).model_dump()
+
+@router.post("/upload")
+async def upload_asset(file: UploadFile = File(...), category: str = "image", tags: str = "[]"):
+    ext = file.filename.rsplit('.', 1)[-1] if '.' in (file.filename or '') else ''
+    fname = f"{uuid.uuid4().hex}.{ext}"
+    fpath = os.path.join(MEDIA_DIR, fname)
+    content = await file.read()
+    with open(fpath, 'wb') as f: f.write(content)
+    conn = get_db()
+    c = conn.execute("INSERT INTO media_assets (user_id,filename,original_name,category,file_size,tags) VALUES (?,?,?,?,?,?)",
+                     [1, fname, file.filename, category, len(content), tags])
+    conn.commit(); conn.close()
+    return ApiResponse(data={"id": c.lastrowid, "filename": fname}, message="上传成功").model_dump()
+
+@router.get("/file/{filename}")
+def serve_file(filename: str):
+    fpath = os.path.join(MEDIA_DIR, filename)
+    if os.path.exists(fpath): return FileResponse(fpath)
+    return {"code": 4004, "message": "File not found"}
+
+@router.delete("/{asset_id}")
+def delete_asset(asset_id: int):
+    conn = get_db()
+    r = conn.execute("SELECT filename FROM media_assets WHERE id=?", [asset_id]).fetchone()
+    if r:
+        fpath = os.path.join(MEDIA_DIR, r["filename"])
+        if os.path.exists(fpath): os.remove(fpath)
+        conn.execute("DELETE FROM media_assets WHERE id=?", [asset_id])
+        conn.commit()
+    conn.close()
+    return ApiResponse(message="已删除").model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/mydashboard.py << 'EOF'
+"""个人仪表盘 — 提成+工作计划+待办+跟进客户+学习"""
+
+from fastapi import APIRouter
+from backend.database import get_db
+from backend.schemas import ApiResponse
+from datetime import date
+
+router = APIRouter()
+COMMISSION_TIERS = [(4500, 25), (6500, 30), (10000, 40), (14000, 50), (20000, 60), (30000, 70)]
+
+
+def calc_comm(m, period, tier):
+    rate = 25
+    for cap, r in COMMISSION_TIERS:
+        if m <= cap: rate = r; break
+    else: rate = 70
+    c = m * (rate / 100)
+    if period <= 3: c *= 0.5
+    if tier == "promo": c *= 0.5
+    return c
+
+
+@router.get("/all")
+def my_dashboard(user_id: int = 0):
+    conn = get_db()
+    # user_id=0 means org-wide view (all users combined)
+    org_wide = (user_id == 0)
+
+    if org_wide:
+        u = {"name": "全公司", "role": "admin"}
+    else:
+        u = conn.execute("SELECT name, role FROM users WHERE id=?", [user_id]).fetchone()
+        if not u: conn.close(); return {"code": 4004, "message": "Not found", "data": None}
+
+    # ── Commission ──
+    if org_wide:
+        quotes = conn.execute("""
+            SELECT qi.monthly_rental_price, qi.rental_period, qi.price_tier, qi.quantity
+            FROM quotes q JOIN quote_items qi ON qi.quote_id=q.id
+            WHERE strftime('%Y-%m',q.quote_date)=strftime('%Y-%m','now')
+        """).fetchall()
+    else:
+        quotes = conn.execute("""
+            SELECT qi.monthly_rental_price, qi.rental_period, qi.price_tier, qi.quantity
+            FROM quotes q JOIN quote_items qi ON qi.quote_id=q.id
+            WHERE q.quoter_name=? AND strftime('%Y-%m',q.quote_date)=strftime('%Y-%m','now')
+        """, [u["name"]]).fetchall()
+    quote_monthly = 0.0; quote_comm = 0.0
+    tm = 0.0; tc = 0.0
+    for r in quotes:
+        m = (r["monthly_rental_price"] or 0) * (r["quantity"] or 0)
+        tm += m; tc += calc_comm(m, r["rental_period"] or 6, r["price_tier"] or "original")
+        quote_monthly += m; quote_comm += calc_comm(m, r["rental_period"] or 6, r["price_tier"] or "original")
+
+    # Performance records this month
+    if org_wide:
+        perf_rows = conn.execute("""
+            SELECT unit_price, quantity, rental_period, amount
+            FROM performance_records
+            WHERE strftime('%Y-%m', deal_date)=strftime('%Y-%m','now')
+        """).fetchall()
+    else:
+        perf_rows = conn.execute("""
+            SELECT unit_price, quantity, rental_period, amount
+            FROM performance_records
+            WHERE user_id=? AND strftime('%Y-%m', deal_date)=strftime('%Y-%m','now')
+        """, [user_id]).fetchall()
+    perf_monthly = 0.0; perf_comm = 0.0
+    for r in perf_rows:
+        m = (r["unit_price"] or 0) * (r["quantity"] or 1)
+        tm += m; tc += calc_comm(m, r["rental_period"] or 6, "original")
+        perf_monthly += m; perf_comm += calc_comm(m, r["rental_period"] or 6, "original")
+    cr, nt = 25, None
+    for cap, rate in COMMISSION_TIERS:
+        if tm <= cap: cr = rate; nt = {"target": cap, "rate": rate, "diff": round(cap - tm, 2), "extra": round((cap - tm) * (rate / 100), 2)}; break
+    else: cr = 70
+    # Projected: sum estimated_amount from customers where estimated_close_date is this month
+    if org_wide:
+        proj_rows = conn.execute("""
+            SELECT extra_data FROM customers WHERE extra_data LIKE '%estimated_close_date%'
+        """).fetchall()
+    else:
+        proj_rows = conn.execute("""
+            SELECT extra_data FROM customers WHERE owner_id=? AND extra_data LIKE '%estimated_close_date%'
+        """, [user_id]).fetchall()
+    pm = 0.0
+    import json as _json
+    current_month = __import__('datetime').date.today().strftime('%Y-%m')
+    for row in proj_rows:
+        try:
+            ex = _json.loads(row["extra_data"])
+            edate = ex.get("estimated_close_date", "")
+            if edate and edate.startswith(current_month):
+                pm += float(ex.get("estimated_amount", 0) or 0)
+        except: pass
+    pr = cr / 100
+    if tm + pm > 0:
+        cb = tm + pm
+        for cap, rate in COMMISSION_TIERS:
+            if cb <= cap: pr = rate / 100; break
+        else: pr = 0.7
+    pct = min((tm / COMMISSION_TIERS[-1][0]) * 100, 100) if tm > 0 else 0
+
+    # ── Work Plans ──
+    if org_wide:
+        plans = conn.execute("SELECT id,time_period,content,workload,completed FROM work_plans WHERE plan_date=date('now') ORDER BY id").fetchall()
+    else:
+        plans = conn.execute("SELECT id,time_period,content,workload,completed FROM work_plans WHERE user_id=? AND plan_date=date('now') ORDER BY id", [user_id]).fetchall()
+    wp = [{"id": p["id"], "time": p["time_period"], "content": p["content"], "workload": p["workload"],
+           "done": p["completed"], "pct": round((p["completed"] / 1) * 100) if p["workload"] else 0} for p in plans]
+    for p in wp:
+        try: p["pct"] = round((float(p["done"]) / float(p["workload"].replace("小时","").strip() or 1)) * 100)
+        except: p["pct"] = 0
+
+    # ── Todos ──
+    if org_wide:
+        tasks = conn.execute("SELECT id,title,status,priority,importance,due_time FROM daily_tasks WHERE task_date=date('now') ORDER BY importance DESC, due_time").fetchall()
+    else:
+        tasks = conn.execute("SELECT id,title,status,priority,importance,due_time FROM daily_tasks WHERE user_id=? AND task_date=date('now') ORDER BY importance DESC, due_time", [user_id]).fetchall()
+    td = [{"id": t["id"], "title": t["title"], "status": t["status"], "importance": t["importance"] or 0, "due": t["due_time"] or ""} for t in tasks]
+    done_c = sum(1 for t in tasks if t["status"] == "done")
+
+    # ── Follow-ups ──
+    if org_wide:
+        fus = conn.execute("""
+            SELECT f.id, f.note, f.status, c.id as cid, c.name as cname, c.grade
+            FROM follow_ups f JOIN customers c ON f.customer_id=c.id
+            WHERE f.reminder_time <= datetime('now','+24 hours') AND f.status='pending'
+            ORDER BY f.reminder_time
+        """).fetchall()
+    else:
+        fus = conn.execute("""
+            SELECT f.id, f.note, f.status, c.id as cid, c.name as cname, c.grade
+            FROM follow_ups f JOIN customers c ON f.customer_id=c.id
+            WHERE f.reminder_time <= datetime('now','+24 hours') AND f.status='pending' AND c.owner_id=?
+            ORDER BY f.reminder_time
+        """, [user_id]).fetchall()
+    fu_list = [{"id": f["id"], "note": f["note"], "customer_id": f["cid"], "customer_name": f["cname"], "grade": f["grade"]} for f in fus]
+
+    # Also include customers with next_follow_up set (from extra_data)
+    if org_wide:
+        extra_fus = conn.execute("""
+            SELECT id as cid, name as cname, grade, extra_data FROM customers
+            WHERE extra_data LIKE '%next_follow_up%'
+        """).fetchall()
+    else:
+        extra_fus = conn.execute("""
+            SELECT id as cid, name as cname, grade, extra_data FROM customers
+            WHERE owner_id=? AND extra_data LIKE '%next_follow_up%'
+        """, [user_id]).fetchall()
+    for row in extra_fus:
+        try:
+            ex = _json.loads(row["extra_data"])
+            nf = ex.get("next_follow_up","")
+            if nf and nf <= str(__import__('datetime').date.today()):
+                if not any(f["customer_id"] == row["cid"] for f in fu_list):
+                    fu_list.append({"id": 0, "note": "跟进提醒", "customer_id": row["cid"], "customer_name": row["cname"], "grade": row["grade"]})
+        except: pass
+
+    # ── Learning ──
+    if org_wide:
+        lps = conn.execute("SELECT id,title,category,progress,target FROM learning_plans WHERE status='active'").fetchall()
+    else:
+        lps = conn.execute("SELECT id,title,category,progress,target FROM learning_plans WHERE user_id=? AND status='active'", [user_id]).fetchall()
+    lp = [{"id": p["id"], "title": p["title"], "category": p["category"], "progress": p["progress"], "target": p["target"]} for p in lps]
+
+    # Recent performance records
+    if org_wide:
+        recent_perf = conn.execute("""
+            SELECT pr.id, pr.title, pr.amount, pr.deal_date, c.name as customer_name, u.name as user_name
+            FROM performance_records pr
+            LEFT JOIN customers c ON pr.customer_id = c.id
+            LEFT JOIN users u ON pr.user_id = u.id
+            ORDER BY pr.created_at DESC LIMIT 5
+        """).fetchall()
+    else:
+        recent_perf = conn.execute("""
+            SELECT pr.id, pr.title, pr.amount, pr.deal_date, c.name as customer_name
+            FROM performance_records pr
+            LEFT JOIN customers c ON pr.customer_id = c.id
+            WHERE pr.user_id = ?
+            ORDER BY pr.created_at DESC LIMIT 5
+        """, [user_id]).fetchall()
+    rp = [{"id": r["id"], "title": r["title"], "amount": r["amount"], "deal_date": r["deal_date"],
+           "customer_name": r["customer_name"] or ""} for r in recent_perf]
+
+    conn.close()
+    return ApiResponse(data={
+        "user": {"name": u["name"], "role": u["role"]},
+        "commission": {"total_monthly": round(tm, 2), "total_commission": round(tc, 2),
+                       "projected_monthly": round(pm, 2), "projected_commission": round(pm * pr, 2),
+                       "expected_total": round(tc + pm * pr, 2),
+                       "current_rate": cr, "pct": round(pct, 1), "tiers": [{"cap": c, "rate": r} for c, r in COMMISSION_TIERS], "next_tier": nt,
+                       "sources": {
+                           "quotes": {"monthly": round(quote_monthly, 2), "commission": round(quote_comm, 2)},
+                           "performance": {"monthly": round(perf_monthly, 2), "commission": round(perf_comm, 2)},
+                       }},
+        "work_plans": wp,
+        "todos": td,
+        "todo_stats": {"done": done_c, "total": len(tasks)},
+        "follow_ups": fu_list,
+        "learning": lp,
+        "recent_performances": rp,
+    }).model_dump()
+
+
+@router.put("/work-plan/{plan_id}")
+def update_plan(plan_id: int, completed: float = 0):
+    conn = get_db()
+    conn.execute("UPDATE work_plans SET completed=? WHERE id=?", [completed, plan_id])
+    conn.commit(); conn.close()
+    return ApiResponse(message="Updated").model_dump()
+
+
+@router.put("/todo/{todo_id}")
+def update_todo(todo_id: int, status: str = "done"):
+    conn = get_db()
+    conn.execute("UPDATE daily_tasks SET status=? WHERE id=?", [status, todo_id])
+    conn.commit(); conn.close()
+    return ApiResponse(message="Updated").model_dump()
+
+
+@router.post("/todo")
+def create_todo(user_id: int = 1, title: str = "", importance: int = 0, due_time: str = ""):
+    conn = get_db()
+    c = conn.execute("INSERT INTO daily_tasks (user_id,title,status,priority,importance,due_time) VALUES (?,?,?,?,?,?)",
+                     [user_id, title, 'pending', 'normal', importance, due_time])
+    conn.commit(); conn.close()
+    return ApiResponse(data={"id": c.lastrowid}).model_dump()
+
+
+@router.post("/work-plan")
+def create_plan(user_id: int = 1, time_period: str = "", content: str = "", workload: str = ""):
+    conn = get_db()
+    c = conn.execute("INSERT INTO work_plans (user_id,time_period,content,workload,completed) VALUES (?,?,?,?,0)",
+                     [user_id, time_period, content, workload])
+    conn.commit(); conn.close()
+    return ApiResponse(data={"id": c.lastrowid}).model_dump()
+
+
+@router.delete("/todo/{todo_id}")
+def delete_todo(todo_id: int):
+    conn = get_db(); conn.execute("DELETE FROM daily_tasks WHERE id=?", [todo_id]); conn.commit(); conn.close()
+    return ApiResponse(message="Deleted").model_dump()
+
+
+@router.delete("/work-plan/{plan_id}")
+def delete_plan(plan_id: int):
+    conn = get_db(); conn.execute("DELETE FROM work_plans WHERE id=?", [plan_id]); conn.commit(); conn.close()
+    return ApiResponse(message="Deleted").model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/performance_api.py << 'EOF'
+"""业绩统计 API"""
+
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData
+
+router = APIRouter()
+
+@router.get("/")
+def list_records(user_id: int = 1, page: int = Query(1,ge=1), page_size: int = Query(50,ge=1,le=200), month: str = Query("")):
+    conn = get_db()
+    where = "user_id=?"; params = [user_id]
+    if month:
+        where += " AND strftime('%Y-%m', deal_date)=?"; params.append(month)
+    total = conn.execute(f"SELECT COUNT(*) FROM performance_records WHERE {where}", params).fetchone()[0]
+    items = conn.execute(f"SELECT pr.*, c.name as customer_name FROM performance_records pr LEFT JOIN customers c ON pr.customer_id=c.id WHERE {where} ORDER BY pr.deal_date DESC LIMIT ? OFFSET ?", params + [page_size, (page-1)*page_size]).fetchall()
+    conn.close()
+    return ApiResponse(data=PaginatedData(items=[dict(r) for r in items], total=total, page=page, page_size=page_size).model_dump()).model_dump()
+
+@router.post("/")
+def add_record(user_id: int = 1, customer_id: int = 0, product_id: int = 0, title: str = "", unit_price: float = 0, quantity: int = 1, rental_period: int = 6, deal_date: str = "", notes: str = "", salesperson: str = ""):
+    amount = unit_price * quantity
+    if not title.strip(): title = "成交订单"
+    conn = get_db()
+    c = conn.execute("INSERT INTO performance_records (user_id,customer_id,product_id,title,amount,unit_price,quantity,rental_period,deal_date,notes,salesperson) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     [user_id, customer_id or None, product_id or None, title, amount, unit_price, quantity, rental_period, deal_date or None, notes, salesperson])
+    conn.commit()
+    r = conn.execute("SELECT * FROM performance_records WHERE id=?", [c.lastrowid]).fetchone()
+    conn.close()
+    return ApiResponse(data=dict(r), message="已添加").model_dump()
+
+@router.delete("/{record_id}")
+def delete_record(record_id: int):
+    conn = get_db()
+    conn.execute("DELETE FROM performance_records WHERE id=?", [record_id])
+    conn.commit(); conn.close()
+    return ApiResponse(message="已删除").model_dump()
+
+@router.get("/stats")
+def get_stats(user_id: int = 1, month: str = ""):
+    conn = get_db()
+    where = "user_id=?"; params = [user_id]
+    if month: where += " AND strftime('%Y-%m', deal_date)=?"; params.append(month)
+    total_amount = conn.execute(f"SELECT COALESCE(SUM(amount),0) FROM performance_records WHERE {where}", params).fetchone()[0]
+    total_count = conn.execute(f"SELECT COUNT(*) FROM performance_records WHERE {where}", params).fetchone()[0]
+    # By period
+    by_period = conn.execute(f"SELECT rental_period, COUNT(*) as cnt, COALESCE(SUM(amount),0) as total FROM performance_records WHERE {where} GROUP BY rental_period", params).fetchall()
+    conn.close()
+    return ApiResponse(data={
+        "total_amount": total_amount, "total_count": total_count,
+        "by_period": [{"period": r["rental_period"], "count": r["cnt"], "total": r["total"]} for r in by_period],
+    }).model_dump()
+EOF
+echo "[OK] Group 8/10 complete"

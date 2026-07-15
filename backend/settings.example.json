@@ -1,0 +1,16 @@
+{
+  "ai_api_key": "REPLACE_WITH_YOUR_ARK_API_KEY",
+  "ai_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+  "ai_model": "deepseek-v4-pro",
+  "analyze_api_key": "REPLACE_WITH_YOUR_ARK_API_KEY",
+  "analyze_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+  "analyze_model": "deepseek-v4-pro",
+  "chat_api_key": "REPLACE_WITH_YOUR_ARK_API_KEY",
+  "chat_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+  "chat_model": "doubao-lite-32k",
+  "knowledge_api_key": "REPLACE_WITH_YOUR_ARK_API_KEY",
+  "knowledge_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+  "knowledge_model": "deepseek-v4-pro",
+  "enterprise_protect_days": 20,
+  "manual_protect_days": 30
+}

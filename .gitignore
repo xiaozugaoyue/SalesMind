@@ -1,0 +1,25 @@
+node_modules
+dist
+out
+.DS_Store
+*.log*
+temp
+
+# ── 密钥 / 本地配置（绝不提交）──
+backend/settings.json
+
+# ── 数据库本体（含业务数据，不提交）──
+*.db
+*.sqlite
+*.sqlite3
+
+# ── Python 缓存 ──
+__pycache__/
+*.pyc
+
+# ── 构建产物 / 临时文件 ──
+*.tsbuildinfo
+electron.vite.config.*.mjs
+_fix_inputs.py
+repro_batchpool.py
+background-style-preview.html

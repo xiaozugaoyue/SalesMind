@@ -1,0 +1,633 @@
+# Group 9/10 - 4 files, ~27269 bytes
+# Files: api/products.py, api/quotes.py, api/ranking.py, api/search_api.py
+cd /opt/salesmind
+mkdir -p backend/api
+cat > backend/api/products.py << 'EOF'
+"""设备租赁 API — 设备管理 / 分类筛选 / 三级价格（原价/主管价/特惠价）"""
+
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData, ProductCreate, ProductUpdate
+
+router = APIRouter()
+
+
+def row_to_dict(row) -> dict:
+    return dict(row) if row else {}
+
+
+@router.get("/")
+def list_products(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    search: str = Query(""),
+    category: str = Query(""),
+):
+    """List products with search and filters."""
+    conn = get_db()
+    where = ["1=1"]
+    params = []
+
+    if search:
+        where.append("(name LIKE ? OR description LIKE ?)")
+        params.extend([f"%{search}%", f"%{search}%"])
+    if category:
+        where.append("category = ?")
+        params.append(category)
+
+    where_sql = " AND ".join(where)
+    total = conn.execute(
+        f"SELECT COUNT(*) as total FROM products WHERE {where_sql}", params
+    ).fetchone()["total"]
+
+    items = conn.execute(
+        f"SELECT * FROM products WHERE {where_sql} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+        params + [page_size, (page - 1) * page_size],
+    ).fetchall()
+    conn.close()
+
+    return ApiResponse(
+        data=PaginatedData(
+            items=[row_to_dict(r) for r in items],
+            total=total,
+            page=page,
+            page_size=page_size,
+        ).model_dump()
+    ).model_dump()
+
+
+@router.post("/")
+def create_product(body: ProductCreate):
+    """Create a product."""
+    conn = get_db()
+    cursor = conn.execute(
+        "INSERT INTO products (name, category, specs, price, description) VALUES (?, ?, ?, ?, ?)",
+        [body.name, body.category, body.specs, body.price, body.description],
+    )
+    conn.commit()
+    item = conn.execute("SELECT * FROM products WHERE id = ?", [cursor.lastrowid]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.get("/stats/ranking")
+def product_ranking(
+    sort: str = Query("revenue"),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """All products ranked by sales performance (quotes + performance_records)."""
+    conn = get_db()
+
+    # Aggregate from both systems
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _psales AS "
+                 "SELECT product_id, SUM(rev) as total_rev, SUM(cnt) as total_cnt, SUM(qty) as total_qty "
+                 "FROM ("
+                 "  SELECT qi.product_id, COALESCE(SUM(qi.subtotal), 0) as rev, COUNT(*) as cnt, COALESCE(SUM(qi.quantity), 0) as qty "
+                 "  FROM quote_items qi GROUP BY qi.product_id "
+                 "  UNION ALL "
+                 "  SELECT pr.product_id, COALESCE(SUM(pr.amount), 0) as rev, COUNT(*) as cnt, COALESCE(SUM(pr.quantity), 0) as qty "
+                 "  FROM performance_records pr WHERE pr.product_id IS NOT NULL GROUP BY pr.product_id"
+                 ") GROUP BY product_id")
+
+    order = "total_rev DESC" if sort in ("revenue",) else "total_cnt DESC" if sort in ("count", "deals") else "total_qty DESC"
+    rows = conn.execute(f"""
+        SELECT p.id, p.name, p.category,
+               p.monthly_rental_original, p.monthly_rental_manager, p.monthly_rental_promo,
+               COALESCE(ps.total_rev, 0) as total_revenue,
+               COALESCE(ps.total_cnt, 0) as total_deals,
+               COALESCE(ps.total_qty, 0) as total_quantity
+        FROM products p
+        LEFT JOIN _psales ps ON p.id = ps.product_id
+        ORDER BY {order}
+        LIMIT ?
+    """, [limit]).fetchall()
+
+    conn.execute("DROP TABLE IF EXISTS _psales")
+    conn.close()
+    return ApiResponse(data=[dict(r) for r in rows]).model_dump()
+
+
+@router.get("/{product_id}")
+def get_product(product_id: int):
+    """Get a product."""
+    conn = get_db()
+    item = conn.execute("SELECT * FROM products WHERE id = ?", [product_id]).fetchone()
+    conn.close()
+    if not item:
+        return {"code": 4004, "message": "Product not found", "data": None}
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.put("/{product_id}")
+def update_product(product_id: int, body: ProductUpdate):
+    """Update a product."""
+    conn = get_db()
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if not updates:
+        conn.close()
+        return {"code": 4000, "message": "No fields to update", "data": None}
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [product_id]
+    conn.execute(f"UPDATE products SET {set_clause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", values)
+    conn.commit()
+    item = conn.execute("SELECT * FROM products WHERE id = ?", [product_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(item)).model_dump()
+
+
+@router.get("/{product_id}/sales")
+def product_sales(product_id: int):
+    """Sales statistics for a single product from both quotes and performance_records."""
+    conn = get_db()
+    # From quote_items
+    qi_stats = conn.execute("""
+        SELECT COUNT(*) as cnt, COALESCE(SUM(qi.subtotal), 0) as total_rev,
+               COALESCE(SUM(qi.quantity), 0) as total_qty
+        FROM quote_items qi
+        JOIN quotes q ON qi.quote_id = q.id
+        WHERE qi.product_id = ?
+    """, [product_id]).fetchone()
+
+    qi_tiers = conn.execute("""
+        SELECT qi.price_tier, COUNT(*) as cnt, COALESCE(SUM(qi.subtotal), 0) as total_rev
+        FROM quote_items qi
+        JOIN quotes q ON qi.quote_id = q.id
+        WHERE qi.product_id = ?
+        GROUP BY qi.price_tier
+    """, [product_id]).fetchall()
+
+    qi_periods = conn.execute("""
+        SELECT qi.rental_period, COUNT(*) as cnt, COALESCE(SUM(qi.subtotal), 0) as total_rev
+        FROM quote_items qi
+        JOIN quotes q ON qi.quote_id = q.id
+        WHERE qi.product_id = ?
+        GROUP BY qi.rental_period
+    """, [product_id]).fetchall()
+
+    # From performance_records
+    pr_stats = conn.execute("""
+        SELECT COUNT(*) as cnt, COALESCE(SUM(amount), 0) as total_rev,
+               COALESCE(SUM(quantity), 0) as total_qty
+        FROM performance_records
+        WHERE product_id = ?
+    """, [product_id]).fetchone()
+
+    pr_periods = conn.execute("""
+        SELECT rental_period, COUNT(*) as cnt, COALESCE(SUM(amount), 0) as total_rev
+        FROM performance_records
+        WHERE product_id = ?
+        GROUP BY rental_period
+    """, [product_id]).fetchall()
+
+    conn.close()
+    return ApiResponse(data={
+        "product_id": product_id,
+        "total_deals": (qi_stats["cnt"] or 0) + (pr_stats["cnt"] or 0),
+        "total_revenue": round((qi_stats["total_rev"] or 0) + (pr_stats["total_rev"] or 0), 2),
+        "total_quantity": (qi_stats["total_qty"] or 0) + (pr_stats["total_qty"] or 0),
+        "quote_tiers": [dict(r) for r in qi_tiers],
+        "quote_periods": [dict(r) for r in qi_periods],
+        "performance_periods": [dict(r) for r in pr_periods],
+    }).model_dump()
+
+
+@router.delete("/{product_id}")
+def delete_product(product_id: int):
+    """Delete a product."""
+    conn = get_db()
+    conn.execute("DELETE FROM products WHERE id = ?", [product_id])
+    conn.commit()
+    conn.close()
+    return ApiResponse(message="Product deleted").model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/quotes.py << 'EOF'
+"""Quotation management and export API — monthly rental + tiered pricing."""
+
+import json, io, os
+from datetime import date
+from fastapi import APIRouter, Query
+from fastapi.responses import StreamingResponse
+from backend.database import get_db
+from backend.schemas import ApiResponse, PaginatedData, QuoteCreate, QuoteUpdate
+
+router = APIRouter()
+
+PRICE_TIERS = {"original": "原价", "manager": "主管价", "promo": "特惠价"}
+RENTAL_PERIOD_OPTIONS = [3, 6, 12]  # months
+
+def row_to_dict(row):
+    return dict(row) if row else {}
+
+
+@router.get("/")
+def list_quotes(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
+    conn = get_db()
+    total = conn.execute("SELECT COUNT(*) as t FROM quotes").fetchone()["t"]
+    items = conn.execute("SELECT * FROM quotes ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                         [page_size, (page - 1) * page_size]).fetchall()
+    conn.close()
+    return ApiResponse(data=PaginatedData(
+        items=[row_to_dict(r) for r in items], total=total, page=page, page_size=page_size
+    ).model_dump()).model_dump()
+
+
+@router.post("/")
+def create_quote(body: QuoteCreate):
+    conn = get_db()
+    total = sum(it.subtotal or it.monthly_rental_price * it.rental_period * it.quantity for it in body.items)
+    qd = body.quote_date or date.today().isoformat()
+    cur = conn.execute(
+        "INSERT INTO quotes (title, customer_id, company_name, quoter_name, contact_info, quote_date, total_amount) VALUES (?,?,?,?,?,?,?)",
+        [body.title or f"报价单 {qd}", body.customer_id, body.company_name, body.quoter_name, body.contact_info, qd, total],
+    )
+    qid = cur.lastrowid
+    for it in body.items:
+        sub = it.subtotal or it.monthly_rental_price * it.rental_period * it.quantity
+        conn.execute(
+            "INSERT INTO quote_items (quote_id, product_id, product_name, specs, monthly_rental_price, price_tier, rental_period, quantity, subtotal) VALUES (?,?,?,?,?,?,?,?,?)",
+            [qid, it.product_id, it.product_name, it.specs, it.monthly_rental_price, it.price_tier, it.rental_period, it.quantity, sub],
+        )
+    conn.commit()
+    q = conn.execute("SELECT * FROM quotes WHERE id=?", [qid]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(q)).model_dump()
+
+
+@router.get("/{quote_id}")
+def get_quote(quote_id: int):
+    conn = get_db()
+    q = conn.execute("SELECT * FROM quotes WHERE id=?", [quote_id]).fetchone()
+    if not q: conn.close(); return {"code": 4004, "message": "Quote not found", "data": None}
+    items = conn.execute("SELECT * FROM quote_items WHERE quote_id=?", [quote_id]).fetchall()
+    result = row_to_dict(q); result["items"] = [row_to_dict(i) for i in items]
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+
+
+@router.put("/{quote_id}")
+def update_quote(quote_id: int, body: QuoteUpdate):
+    conn = get_db()
+    upd = {k: v for k, v in body.model_dump(exclude_none=True, exclude={"items"}).items()}
+    if upd:
+        sets = ", ".join(f"{k}=?" for k in upd)
+        conn.execute(f"UPDATE quotes SET {sets} WHERE id=?", list(upd.values()) + [quote_id])
+    if body.items is not None:
+        total = 0
+        conn.execute("DELETE FROM quote_items WHERE quote_id=?", [quote_id])
+        for it in body.items:
+            sub = it.subtotal or it.monthly_rental_price * it.rental_period * it.quantity
+            total += sub
+            conn.execute(
+                "INSERT INTO quote_items (quote_id,product_id,product_name,specs,monthly_rental_price,price_tier,rental_period,quantity,subtotal) VALUES (?,?,?,?,?,?,?,?,?)",
+                [quote_id, it.product_id, it.product_name, it.specs, it.monthly_rental_price, it.price_tier, it.rental_period, it.quantity, sub],
+            )
+        conn.execute("UPDATE quotes SET total_amount=? WHERE id=?", [total, quote_id])
+    conn.commit()
+    q = conn.execute("SELECT * FROM quotes WHERE id=?", [quote_id]).fetchone()
+    items = conn.execute("SELECT * FROM quote_items WHERE quote_id=?", [quote_id]).fetchall()
+    result = row_to_dict(q); result["items"] = [row_to_dict(i) for i in items]
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+
+
+@router.delete("/{quote_id}")
+def delete_quote(quote_id: int):
+    conn = get_db(); conn.execute("DELETE FROM quotes WHERE id=?", [quote_id]); conn.commit(); conn.close()
+    return ApiResponse(message="Quote deleted").model_dump()
+
+
+@router.put("/{quote_id}/status")
+def update_quote_status(quote_id: int, status: str = "draft"):
+    """Update quote status: draft → sent → accepted / rejected"""
+    if status not in ("draft", "sent", "accepted", "rejected"):
+        return ApiResponse(code=4000, message="Invalid status").model_dump()
+    conn = get_db()
+    conn.execute("UPDATE quotes SET status=? WHERE id=?", [status, quote_id])
+    conn.commit()
+    q = conn.execute("SELECT * FROM quotes WHERE id=?", [quote_id]).fetchone()
+    conn.close()
+    return ApiResponse(data=row_to_dict(q)).model_dump()
+
+
+# ═══ EXPORT ═══
+
+def _get_quote_data(quote_id: int):
+    conn = get_db()
+    q = conn.execute("SELECT * FROM quotes WHERE id=?", [quote_id]).fetchone()
+    if not q: conn.close(); return None, None
+    items = conn.execute("SELECT * FROM quote_items WHERE quote_id=?", [quote_id]).fetchall()
+    conn.close()
+    return row_to_dict(q), [row_to_dict(i) for i in items]
+
+
+@router.get("/{quote_id}/export/html")
+def export_html(quote_id: int):
+    q, items = _get_quote_data(quote_id)
+    if not q: return {"code": 4004, "message": "Quote not found", "data": None}
+    rows = "\n".join(
+        f"<tr><td>{i['product_name']}</td><td>{i['specs'][:60]}</td><td>¥{i['monthly_rental_price']:.0f}/月</td><td>{PRICE_TIERS.get(i.get('price_tier',''),'')}</td><td>{i['rental_period']}个月</td><td>{i['quantity']}</td><td style=\"text-align:right\">¥{i['subtotal']:,.0f}</td></tr>"
+        for i in items
+    )
+    html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>报价单</title>
+<style>body{{font-family:system-ui,sans-serif;padding:40px;color:#1a1d27}}h1{{color:#4F6EF7}}
+table{{width:100%;border-collapse:collapse;margin-top:16px}}th,td{{border:1px solid #e5e7eb;padding:10px 12px;font-size:14px}}
+th{{background:#f5f6fa}}.total{{font-size:18px;font-weight:bold;text-align:right;margin-top:16px}}
+.header{{display:flex;justify-content:space-between;margin-bottom:24px;font-size:14px;color:#6b7280}}</style></head><body>
+<h1>租赁报价单</h1><div class="header"><div><strong>{q['company_name']}</strong><br>报价人：{q['quoter_name']}<br>联系方式：{q['contact_info']}</div>
+<div>报价日期：{q['quote_date']}<br>编号：QT-{quote_id:04d}</div></div>
+<table><thead><tr><th>设备名称</th><th>配置</th><th>月租金</th><th>价格类型</th><th>租期</th><th>数量</th><th>小计</th></tr></thead><tbody>{rows}</tbody></table>
+<p class="total">合计金额：¥{q['total_amount']:,.0f}</p></body></html>"""
+    return StreamingResponse(io.BytesIO(html.encode("utf-8")), media_type="text/html",
+                             headers={"Content-Disposition": f"attachment; filename=quote_{quote_id}.html"})
+
+
+@router.get("/{quote_id}/export/pdf")
+def export_pdf(quote_id: int):
+    q, items = _get_quote_data(quote_id)
+    if not q: return {"code": 4004, "message": "Quote not found", "data": None}
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib import colors
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+    except ImportError:
+        return {"code": 5000, "message": "reportlab not installed", "data": None}
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=40, bottomMargin=40)
+    styles = getSampleStyleSheet()
+    elements = []
+
+    font_name = "Helvetica"
+    for fp in ["C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simsun.ttc", "C:/Windows/Fonts/simhei.ttf"]:
+        if os.path.exists(fp):
+            try: pdfmetrics.registerFont(TTFont("CJK", fp)); font_name = "CJK"; break
+            except: pass
+
+    title_style = ParagraphStyle("T2", parent=styles["Title"], fontName=font_name, fontSize=20, textColor=colors.HexColor("#4F6EF7"))
+    elements.append(Paragraph("租赁报价单", title_style)); elements.append(Spacer(1, 12))
+    info = ParagraphStyle("Info", fontName=font_name, fontSize=10, textColor=colors.HexColor("#6b7280"))
+    elements.append(Paragraph(f"<b>{q['company_name']}</b> &nbsp; 报价人：{q['quoter_name']} &nbsp; 联系方式：{q['contact_info']}", info))
+    elements.append(Paragraph(f"报价日期：{q['quote_date']} &nbsp; 编号：QT-{quote_id:04d}", info)); elements.append(Spacer(1, 16))
+
+    header = ["设备名称", "配置", "月租金", "价格类型", "租期", "数量", "小计"]
+    data = [header]
+    for i in items:
+        data.append([
+            str(i["product_name"]), str(i["specs"])[:50],
+            f"¥{i['monthly_rental_price']:.0f}/月",
+            PRICE_TIERS.get(i.get("price_tier", ""), ""),
+            f"{i['rental_period']}个月", str(i["quantity"]),
+            f"¥{i['subtotal']:,.0f}",
+        ])
+    data.append(["", "", "", "", "", "合计", f"¥{q['total_amount']:,.0f}"])
+
+    table = Table(data, colWidths=[90, 100, 70, 55, 50, 40, 70])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F5F6FA")),
+        ("TEXTSIZE", (0, 0), (-1, -1), 9),
+        ("FONTNAME", (0, 0), (-1, -1), font_name),
+        ("ALIGN", (2, 0), (-1, -1), "RIGHT"),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E5E7EB")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#FAFAFB")]),
+        ("TOPPADDING", (0, 0), (-1, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+        ("FONTNAME", (0, -1), (-1, -1), font_name),
+        ("FONTSIZE", (0, -1), (-1, -1), 12),
+    ]))
+    elements.append(table); elements.append(Spacer(1, 12))
+    elements.append(Paragraph(f"合计金额：¥{q['total_amount']:,.0f}", ParagraphStyle("Total", fontName=font_name, fontSize=14, alignment=2)))
+    doc.build(elements); buf.seek(0)
+    return StreamingResponse(buf, media_type="application/pdf",
+                             headers={"Content-Disposition": f"attachment; filename=quote_{quote_id}.pdf"})
+
+
+@router.get("/{quote_id}/export/image")
+def export_image(quote_id: int):
+    q, items = _get_quote_data(quote_id)
+    if not q: return {"code": 4004, "message": "Quote not found", "data": None}
+    rows = "\n".join(
+        f"<tr><td>{i['product_name']}</td><td>{i['specs'][:40]}</td><td>¥{i['monthly_rental_price']:.0f}/月</td><td>{PRICE_TIERS.get(i.get('price_tier',''),'')}</td><td>{i['rental_period']}个月</td><td>{i['quantity']}</td><td style=\"text-align:right\">¥{i['subtotal']:,.0f}</td></tr>"
+        for i in items
+    )
+    html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>报价单</title>
+<style>body{{font-family:system-ui,sans-serif;padding:20px;color:#1a1d27;width:800px;margin:0 auto}}
+h1{{color:#4F6EF7;font-size:22px;margin-bottom:4px}}
+.header{{display:flex;justify-content:space-between;margin-bottom:16px;font-size:13px;color:#6b7280}}
+table{{width:100%;border-collapse:collapse}}th,td{{border:1px solid #e5e7eb;padding:8px 10px;font-size:13px}}
+th{{background:#f5f6fa}}.total{{font-size:18px;font-weight:bold;text-align:right;margin-top:12px}}</style></head><body>
+<h1>租赁报价单</h1><div class="header"><div><strong>{q['company_name']}</strong><br>报价人：{q['quoter_name']}<br>{q['contact_info']}</div><div>{q['quote_date']}<br>QT-{quote_id:04d}</div></div>
+<table><thead><tr><th>设备</th><th>配置</th><th>月租金</th><th>价格</th><th>租期</th><th>数量</th><th>小计</th></tr></thead><tbody>{rows}</tbody></table>
+<p class="total">合计：¥{q['total_amount']:,.0f}</p></body></html>"""
+    return StreamingResponse(io.BytesIO(html.encode("utf-8")), media_type="text/html",
+                             headers={"Content-Disposition": f"inline; filename=quote_{quote_id}_card.html"})
+EOF
+mkdir -p backend/api
+cat > backend/api/ranking.py << 'EOF'
+"""排行榜 API — 个人业绩 / 小组业绩 / 虚拟形象"""
+
+from fastapi import APIRouter
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+
+
+def _get_user_revenue(conn, user_name: str, user_id: int, monthly: bool = False) -> tuple[float, int, float, int]:
+    """Get combined revenue from quotes (via user_id FK) + performance_records.
+    Falls back to quoter_name match for quotes that predate the user_id FK migration.
+    Returns (total_revenue, quote_count, performance_revenue, performance_count).
+    """
+    date_filter = ""
+    if monthly:
+        date_filter = " AND strftime('%Y-%m', quote_date)=strftime('%Y-%m','now')"
+    quote_rev = conn.execute(
+        f"SELECT COALESCE(SUM(total_amount), 0), COUNT(*) FROM quotes "
+        f"WHERE (user_id = ? OR (user_id IS NULL AND quoter_name = ?)){date_filter}",
+        [user_id, user_name]
+    ).fetchone()
+    q_rev = quote_rev[0] or 0
+    q_cnt = quote_rev[1] or 0
+
+    date_filter2 = date_filter.replace("quote_date", "deal_date")
+    perf = conn.execute(
+        f"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM performance_records "
+        f"WHERE user_id = ?{date_filter2}",
+        [user_id]
+    ).fetchone()
+    p_rev = perf[0] or 0
+    p_cnt = perf[1] or 0
+
+    return (q_rev + p_rev, q_cnt, p_rev, p_cnt)
+
+
+@router.get("/personal")
+def personal_ranking():
+    """个人业绩排行：营收（quotes + performance）、成交单数、客户数、活跃对话"""
+    conn = get_db()
+    users = conn.execute("SELECT id, name, role, avatar, signature FROM users").fetchall()
+    result = []
+    for u in users:
+        total_rev, q_cnt, p_rev, p_cnt = _get_user_revenue(conn, u["name"], u["id"])
+        won = conn.execute(
+            "SELECT COUNT(*) FROM conversations c2 JOIN customers cust ON c2.customer_id=cust.id "
+            "WHERE cust.owner_id=? AND c2.status='won'",
+            [u["id"]],
+        ).fetchone()[0]
+        active = conn.execute(
+            "SELECT COUNT(*) FROM conversations c2 JOIN customers cust ON c2.customer_id=cust.id "
+            "WHERE cust.owner_id=? AND c2.status='active'",
+            [u["id"]],
+        ).fetchone()[0]
+        cust_count = conn.execute(
+            "SELECT COUNT(*) FROM customers WHERE owner_id=?", [u["id"]]
+        ).fetchone()[0]
+        result.append({
+            "id": u["id"], "name": u["name"], "role": u["role"],
+            "avatar": u["avatar"] or "", "signature": u["signature"] or "",
+            "revenue": round(total_rev, 2),
+            "quote_revenue": round(total_rev - p_rev, 2),
+            "performance_revenue": round(p_rev, 2),
+            "quote_count": q_cnt, "performance_count": p_cnt,
+            "won_deals": won, "active_chats": active,
+            "customer_count": cust_count,
+        })
+    result.sort(key=lambda x: x["revenue"], reverse=True)
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+
+
+@router.get("/team")
+def team_ranking():
+    """小组业绩排行：按组汇总（quotes + performance）"""
+    conn = get_db()
+    teams = conn.execute("SELECT DISTINCT team_id FROM users").fetchall()
+    result = []
+    for t in teams:
+        tid = t["team_id"]
+        members = conn.execute("SELECT id, name FROM users WHERE team_id=?", [tid]).fetchall()
+        member_ids = [m["id"] for m in members]
+        member_names = [m["name"] for m in members]
+        if not member_ids:
+            continue
+        placeholders = ",".join("?" * len(member_ids))
+
+        total_rev = 0.0
+        q_cnt = 0
+        p_rev = 0.0
+        p_cnt = 0
+        for m in members:
+            rev, qc, pr, pc = _get_user_revenue(conn, m["name"], m["id"])
+            total_rev += rev
+            q_cnt += qc
+            p_rev += pr
+            p_cnt += pc
+
+        won = conn.execute(
+            f"SELECT COUNT(*) FROM conversations c2 JOIN customers cust ON c2.customer_id=cust.id "
+            f"WHERE cust.owner_id IN ({placeholders}) AND c2.status='won'",
+            member_ids,
+        ).fetchone()[0]
+        total_cust = conn.execute(
+            f"SELECT COUNT(*) FROM customers WHERE owner_id IN ({placeholders})", member_ids
+        ).fetchone()[0]
+        result.append({
+            "team_id": tid, "team_name": f"第{tid}组", "member_count": len(members),
+            "revenue": round(total_rev, 2),
+            "quote_revenue": round(total_rev - p_rev, 2),
+            "performance_revenue": round(p_rev, 2),
+            "quote_count": q_cnt, "performance_count": p_cnt,
+            "won_deals": won, "customer_count": total_cust, "members": member_names,
+        })
+    result.sort(key=lambda x: x["revenue"], reverse=True)
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+
+
+@router.get("/monthly")
+def monthly_ranking():
+    """本月排行（quotes + performance）"""
+    conn = get_db()
+    users = conn.execute("SELECT id, name, role, avatar, signature FROM users").fetchall()
+    result = []
+    for u in users:
+        total_rev, q_cnt, p_rev, p_cnt = _get_user_revenue(conn, u["name"], u["id"], monthly=True)
+        won = conn.execute(
+            "SELECT COUNT(*) FROM conversations c2 JOIN customers cust ON c2.customer_id=cust.id "
+            "WHERE cust.owner_id=? AND c2.status='won' AND strftime('%Y-%m',c2.updated_at)=strftime('%Y-%m','now')",
+            [u["id"]],
+        ).fetchone()[0]
+        result.append({
+            "id": u["id"], "name": u["name"], "role": u["role"],
+            "avatar": u["avatar"] or "", "signature": u["signature"] or "",
+            "revenue": round(total_rev, 2),
+            "quote_revenue": round(total_rev - p_rev, 2),
+            "performance_revenue": round(p_rev, 2),
+            "quote_count": q_cnt, "performance_count": p_cnt,
+            "won_deals": won,
+        })
+    result.sort(key=lambda x: x["revenue"], reverse=True)
+    conn.close()
+    return ApiResponse(data=result).model_dump()
+EOF
+mkdir -p backend/api
+cat > backend/api/search_api.py << 'EOF'
+"""全局搜索 API"""
+
+from fastapi import APIRouter, Query
+from backend.database import get_db
+from backend.schemas import ApiResponse
+
+router = APIRouter()
+
+@router.get("/")
+def global_search(q: str = Query(""), user_id: int = 1, limit: int = 10):
+    if not q.strip(): return ApiResponse(data=[]).model_dump()
+    conn = get_db()
+    results = []
+
+    # Customers
+    customers = conn.execute("""
+        SELECT id, name, company, phone, 'customer' as type
+        FROM customers WHERE owner_id=? AND (name LIKE ? OR company LIKE ? OR phone LIKE ?)
+        LIMIT ?
+    """, [user_id, f"%{q}%", f"%{q}%", f"%{q}%", limit]).fetchall()
+    for r in customers:
+        results.append({"id": r["id"], "title": r["name"], "subtitle": r["company"] or r["phone"] or "", "type": "customer", "url": "/customers"})
+
+    # Conversations
+    convs = conn.execute("""
+        SELECT c.id, c.title, cust.name as cname, 'conversation' as type
+        FROM conversations c JOIN customers cust ON c.customer_id=cust.id
+        WHERE cust.owner_id=? AND c.title LIKE ?
+        LIMIT ?
+    """, [user_id, f"%{q}%", limit]).fetchall()
+    for r in convs:
+        results.append({"id": r["id"], "title": r["title"], "subtitle": r["cname"] or "", "type": "conversation", "url": "/chat"})
+
+    # Knowledge
+    kb = conn.execute("""
+        SELECT id, title, category, 'knowledge' as type
+        FROM knowledge WHERE title LIKE ? OR content LIKE ?
+        LIMIT ?
+    """, [f"%{q}%", f"%{q}%", limit]).fetchall()
+    for r in kb:
+        results.append({"id": r["id"], "title": r["title"], "subtitle": r["category"] or "", "type": "knowledge", "url": "/knowledge"})
+
+    # Products
+    prods = conn.execute("""
+        SELECT id, name, category, 'product' as type
+        FROM products WHERE name LIKE ? OR description LIKE ?
+        LIMIT ?
+    """, [f"%{q}%", f"%{q}%", limit]).fetchall()
+    for r in prods:
+        results.append({"id": r["id"], "title": r["name"], "subtitle": r["category"] or "", "type": "product", "url": "/products"})
+
+    conn.close()
+    results.sort(key=lambda x: len(x["title"]))
+    return ApiResponse(data=results[:limit]).model_dump()
+EOF
+echo "[OK] Group 9/10 complete"

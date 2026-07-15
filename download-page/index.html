@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Love SalesWork · 下载</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --card: rgba(255,255,255,0.06);
+    --border: rgba(255,255,255,0.12);
+    --text: #e8edf7;
+    --muted: #9aa6bf;
+    --accent: #6d8bff;
+    --accent2: #9b6bff;
+    --ok: #3ddc97;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(1200px 600px at 15% -10%, rgba(109,139,255,0.18), transparent 60%),
+      radial-gradient(1000px 500px at 110% 10%, rgba(155,107,255,0.16), transparent 55%),
+      var(--bg);
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px;
+  }
+  .card {
+    width: min(560px, 100%);
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    padding: 38px 34px;
+    backdrop-filter: blur(30px) saturate(160%);
+    -webkit-backdrop-filter: blur(30px) saturate(160%);
+    box-shadow: 0 30px 80px rgba(0,0,0,0.45);
+    animation: rise 0.5s cubic-bezier(0.16,1,0.3,1) both;
+  }
+  @keyframes rise { from { opacity:0; transform: translateY(14px); } to { opacity:1; transform:none; } }
+  .logo {
+    width: 56px; height: 56px; border-radius: 16px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 22px; color: #fff; margin-bottom: 18px;
+    box-shadow: 0 10px 30px rgba(109,139,255,0.45);
+  }
+  h1 { font-size: 26px; font-weight: 700; letter-spacing: 0.3px; }
+  .sub { color: var(--muted); margin-top: 6px; font-size: 14px; }
+  .ver {
+    display: inline-flex; align-items: center; gap: 8px;
+    margin-top: 16px; padding: 6px 12px; border-radius: 999px;
+    background: rgba(61,220,151,0.12); border: 1px solid rgba(61,220,151,0.3);
+    color: var(--ok); font-size: 13px; font-weight: 600;
+  }
+  .ver .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+  .btn {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    margin-top: 26px; padding: 16px 22px; border-radius: 14px; border: none;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #fff; font-size: 16px; font-weight: 700; cursor: pointer;
+    text-decoration: none; transition: transform 0.2s cubic-bezier(0.16,1,0.3,1), box-shadow 0.2s;
+    box-shadow: 0 14px 34px rgba(109,139,255,0.4);
+  }
+  .btn:hover { transform: translateY(-2px) scale(1.01); box-shadow: 0 20px 44px rgba(109,139,255,0.55); }
+  .btn:active { transform: translateY(0) scale(0.99); }
+  .meta { margin-top: 14px; font-size: 12.5px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; }
+  .meta b { color: var(--text); font-weight: 600; }
+  .note {
+    margin-top: 24px; padding: 14px 16px; border-radius: 12px;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border);
+    font-size: 13px; line-height: 1.7; color: var(--muted);
+  }
+  .note b { color: var(--text); }
+  .sha {
+    margin-top: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; color: var(--muted); word-break: break-all;
+    background: rgba(0,0,0,0.25); border-radius: 8px; padding: 8px 10px;
+  }
+  .foot { margin-top: 22px; font-size: 12px; color: var(--muted); text-align: center; }
+  .err { color: #ff8a8a; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">L</div>
+    <h1>Love SalesWork</h1>
+    <div class="sub">AI 智能销售助手 · 客户端安装包下载</div>
+    <div class="ver"><span class="dot"></span><span id="ver">读取最新版本中…</span></div>
+
+    <a class="btn" id="dl" href="#" download>⬇ 下载最新安装包</a>
+    <div class="meta">
+      <span>大小：<b id="size">—</b></span>
+      <span>系统：<b>Windows 10 / 11（64 位）</b></span>
+    </div>
+
+    <div class="note">
+      <b>本版重点（12.2.20）：</b>修复「用一会儿就闪退」——新增崩溃自检日志与错误提示，并加固启动兼容性。
+      安装后若仍闪退，请把日志文件 <code>C:\Users\你的用户名\AppData\Roaming\LoveSalesWork\crash.log</code> 发给开发者即可精准定位。
+    </div>
+    <div class="sha" id="sha">SHA512：读取中…</div>
+
+    <div class="foot">安装后程序会自动检测更新 · 无需手动重复下载</div>
+  </div>
+
+<script>
+  (async () => {
+    const $ = id => document.getElementById(id);
+    const fallback = { version: "12.2.20", exe: "LoveSalesWork-12.2.20-setup.exe", sha: "DKCG4kwJ9ucczsVXb35irsw0ydM+vq2EqZldDPaYDLzmUYKdMUyQj04vkUog1c+sa1MxwmPuM7LVNV4FwGd/RA==", size: 106036541 };
+    try {
+      const yml = await (await fetch("latest.yml")).text();
+      const version = (yml.match(/^version:\s*(\S+)/m) || [])[1] || fallback.version;
+      const exe = (yml.match(/^path:\s*(\S+)/m) || [])[1] || fallback.exe;
+      const blk = yml.match(new RegExp("url:\\s*" + exe.replace(/\./g, "\\.") + "[\\s\\S]*?(size:\\s*(\\d+))?[\\s\\S]*?sha512:\\s*(\\S+)"));
+      const sha = (blk && blk[3]) || fallback.sha;
+      const size = (blk && blk[2]) || fallback.size;
+      $("ver").textContent = "最新版本 v" + version;
+      $("dl").href = exe;
+      $("sha").textContent = "SHA512：" + sha;
+      $("size").textContent = (size / 1048576).toFixed(1) + " MB";
+    } catch (e) {
+      $("ver").textContent = "最新版本 v" + fallback.version;
+      $("dl").href = fallback.exe;
+      $("sha").textContent = "SHA512：" + fallback.sha;
+      $("size").textContent = (fallback.size / 1048576).toFixed(1) + " MB";
+      const n = document.createElement("div");
+      n.className = "note err";
+      n.style.marginTop = "10px";
+      n.textContent = "（未能自动读取版本信息，已回退到已知最新版）";
+      $("sha").after(n);
+    }
+  })();
+</script>
+</body>
+</html>

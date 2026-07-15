@@ -1,0 +1,29 @@
+[Unit]
+Description=SalesMind CRM Backend
+After=network.target
+
+[Service]
+Type=exec
+User=salesmind
+Group=salesmind
+WorkingDirectory=/opt/salesmind
+Environment=PATH=/opt/salesmind/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/salesmind/venv/bin/uvicorn backend.main:app \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --workers 4 \
+    --log-level info
+Restart=always
+RestartSec=5
+StandardOutput=append:/opt/salesmind/logs/uvicorn.log
+StandardError=append:/opt/salesmind/logs/uvicorn-error.log
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/salesmind
+
+[Install]
+WantedBy=multi-user.target
